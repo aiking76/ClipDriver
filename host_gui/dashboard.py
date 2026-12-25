@@ -1,13 +1,27 @@
 """Four independent output shafts. Only explicit user actions can request motion."""
 from collections import deque
+import sys
 import math
 import queue
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 from serial.tools import list_ports
-from protocol import encode_target, parse_feedback
+from protocol import encode_target, parse_feedback, encode_jaw, LIMITS, KEYS, jog_target
 from serial_link import SerialLink
+
+# Tk on Windows uses Mod1 for Num Lock and 0x20000 for Alt.
+SHORTCUT_MASK = 0x20004 if sys.platform == "win32" else 0x0c
+
+def motion_key(event):
+    name=event.keysym.lower()
+    return {"kp_1":"1","kp_2":"2"}.get(name,name)
+
+if sys.platform == "win32":
+    import ctypes
+    associate_ime=ctypes.WinDLL("imm32").ImmAssociateContext
+    associate_ime.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
+    associate_ime.restype=ctypes.c_void_p
 
 BG = "#080f19"
 PANEL = "#101d2c"
@@ -38,221 +52,268 @@ def button(parent, text, command, bg=EDGE, fg=TEXT):
                      font=(FONT, -14, "bold"), bd=0, padx=14, pady=6, highlightthickness=0)
 
 
+
+NAMES = ("主轴旋转", "俯仰", "夹爪 A", "夹爪 B")
+REF = {"unset":"临时坐标 · 未标零", "temporary":"临时坐标 · 待保存", "saving":"停稳后保存",
+       "saved":"零位及角度已保存", "lost":"位置不确定 · 请重新对中标零",
+       "boot":"正在核对位置", "error":"存储异常 · 禁止运动"}
+
+
 class AxisPanel:
-    def __init__(self, app, parent, axis):
-        self.app, self.axis = app, axis
+    def __init__(self,app,parent,axis):
+        self.app,self.axis = app,axis
+        self.lo,self.hi = LIMITS[axis-1]
         self.color = COLORS[axis-1]
-        self.sample = None
-        self.timestamp = 0
-        self.history = deque(maxlen=100)
-        self.live = tk.BooleanVar(value=False)
         self.value = tk.StringVar(value="0.0")
-        box = tk.Frame(parent, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
-        box.grid(row=(axis-1)//2, column=(axis-1)%2, sticky="nsew", padx=6, pady=6)
-        head = tk.Frame(box, bg=PANEL)
-        head.pack(fill="x", padx=18, pady=(13, 4))
-        tk.Frame(head, bg=self.color, width=4, height=19).pack(side="left", padx=(0, 10))
-        label(head, f"M{axis}", 21, self.color, MONO, True).pack(side="left")
-        label(head, f"  /  E{axis}", 15, MUTED, MONO).pack(side="left")
-        self.state = label(head, "●  离线", 14, MUTED, bold=True)
-        self.state.pack(side="right")
-        self.single = label(head, "电机单圈  —", 14, MUTED)
-        self.single.pack(side="left", padx=20)
-        controls = tk.Frame(box, bg=PANEL)
-        controls.pack(side="bottom", fill="x", padx=18, pady=(5, 15))
-        self.entry = tk.Entry(controls, textvariable=self.value, width=7, font=(MONO, -18),
-                              bg=DARK, fg=TEXT, insertbackground=TEXT, justify="center",
-                              disabledbackground=DARK, disabledforeground=MUTED,
-                              relief="flat", highlightthickness=1, highlightbackground=EDGE,
-                              highlightcolor=self.color)
-        self.entry.pack(side="left", ipady=5)
-        self.entry.bind("<Return>", lambda e: self.send())
-        self.entry.bind("<KeyRelease>", self.sync_entry)
-        label(controls, "°", 19, MUTED).pack(side="left", padx=(4, 9))
-        self.send_btn = button(controls, "发送", self.send, self.color, BG)
-        self.send_btn.pack(side="left")
-        self.stop_btn = button(controls, "停止", self.stop, "#382331", RED)
-        self.stop_btn.pack(side="right")
-        self.check = tk.Checkbutton(controls, text="实时拖动", variable=self.live,
-                                    font=(FONT, -13), bg=PANEL, fg=MUTED, selectcolor=DARK,
-                                    activebackground=PANEL, activeforeground=TEXT, bd=0)
-        self.check.pack(side="right", padx=10)
-        self.note = label(box, "等待串口反馈", 13, MUTED, anchor="w")
-        self.note.pack(side="bottom", fill="x", padx=18)
-        self.track = tk.Canvas(box, bg=PANEL, height=41, highlightthickness=0)
-        self.track.pack(side="bottom", fill="x", padx=18)
-        self.track.bind("<Configure>", self.draw_slider)
-        for event in ("<Button-1>", "<B1-Motion>"):
-            self.track.bind(event, self.slide)
-        self.dial = tk.Canvas(box, bg=PANEL, width=1, height=1, highlightthickness=0)
-        self.dial.pack(fill="both", expand=True, padx=12)
-        self.dial.bind("<Configure>", self.draw)
+        self.live = tk.BooleanVar(value=False)
+        self.timestamp = 0
+        self.sample = None
+        self.enabled = False
+        self.scales = []
+        box = tk.Frame(parent,bg=PANEL,padx=9,pady=12)
+        box.grid(row=0,column=axis-1,sticky="nsew",padx=3)
+        tk.Frame(box,bg=self.color,height=2).pack(fill="x",pady=(0,10))
+        label(box,f"M{axis}   /   E{axis}",16,self.color,MONO,True).pack()
+        label(box,NAMES[axis-1],14).pack(pady=3)
+        self.state = label(box,"离线",12,MUTED)
+        self.state.pack()
+        self.dial = tk.Canvas(box,bg=PANEL,width=1,height=125,highlightthickness=0)
+        self.dial.pack(fill="both",expand=True)
+        self.dial.bind("<Configure>",self.draw)
+        self.single = label(box,"",12,MUTED)
+        self.single.pack()
+        self.metrics = label(box,"",13,TEXT,MONO)
+        self.metrics.pack(pady=(6,3))
+        self.note = label(box,"",12,MUTED,wraplength=145,height=2)
+        self.note.pack(fill="x")
+        self.add_scale(box)
+        label(box,f"{self.lo}°  —  {self.hi}°",12,MUTED,MONO).pack()
+        row=tk.Frame(box,bg=PANEL)
+        row.pack(pady=6)
+        self.entry=tk.Entry(row,textvariable=self.value,width=6,justify="center",fg=TEXT,
+                            insertbackground=TEXT,bg=DARK,font=(MONO,-16),relief="flat")
+        self.entry.pack(side="left",ipady=5)
+        self.entry.bind("<Return>",lambda e:self.send())
+        self.entry.bind("<FocusOut>",lambda e:self.sync_entry())
+        self.send_btn=button(row,"发送",self.send,self.color,BG)
+        self.send_btn.config(padx=7)
+        self.send_btn.pack(side="left",padx=(4,0))
+        self.check=tk.Checkbutton(box,text="实时拖动",variable=self.live,bg=PANEL,fg=MUTED,
+            selectcolor=DARK,activebackground=PANEL,activeforeground=TEXT,font=(FONT,-12),bd=0)
+        self.check.pack()
+        button(box,"停止",self.stop,"#382331",RED).pack(fill="x",pady=(7,0))
         self.reset("离线")
 
-    def reset(self, status):
-        self.sample = None
-        self.single.config(text="电机单圈  —")
-        self.history.clear()
-        self.live.set(False)
-        self.state.config(text="●  "+status, fg=MUTED)
-        self.note.config(text="等待四轴闭环反馈", fg=MUTED)
-        self.controls(False)
-        self.draw()
+    def add_scale(self,parent):
+        # Shared draft angle on the main control and individual trim panels.
+        v=tk.DoubleVar(value=0)
+        scale=tk.Scale(parent,variable=v,from_=self.lo,to=self.hi,orient="horizontal",
+            resolution=.1,bg=parent["bg"],fg=TEXT,troughcolor=EDGE,activebackground=self.color,
+            highlightthickness=0,bd=0,width=9,sliderlength=18,length=60,showvalue=False)
+        scale.pack(fill="x",expand=True if parent["bg"]==DARK else False)
+        self.scales.append((v,scale))
+        def changed(*_):
+            if getattr(self,"syncing",False) or not self.enabled or not self.fresh(): return
+            self.value.set(f"{v.get():.1f}")
+            self.sync_entry()
+            if self.live.get(): self.send()
+        v.trace_add("write",changed)
+        scale.config(state="normal" if self.enabled else "disabled")
 
-    def controls(self, enabled, retry=False):
-        self.enabled = enabled
-        for widget in (self.entry, self.check):
-            widget.config(state="normal" if enabled else "disabled")
+    def sync_entry(self):
+        n=self.target()
+        if n is None: return
+        self.syncing=True
+        try:
+            for v,_ in self.scales: v.set(n)
+        finally: self.syncing=False
+
+    def controls(self,enabled,retry=False):
+        self.enabled=enabled
+        state="normal" if enabled else "disabled"
+        for w in (self.entry,self.check,*(w for _,w in self.scales)): w.config(state=state)
         self.send_btn.config(state="normal" if enabled or retry else "disabled",
-                             bg=self.color if enabled or retry else EDGE,
-                             text="复检" if retry else "发送")
-        self.draw_slider()
+            text="复检" if retry else "发送",bg=self.color if enabled or retry else EDGE)
+        if not enabled: self.live.set(False)
+
+    def reset(self,status):
+        self.sample=None
+        self.controls(False)
+        self.state.config(text=status,fg=MUTED)
+        self.metrics.config(text="目标 —\n速度 —\n输出 —")
+        self.note.config(text="等待反馈")
+        self.single.config(text="单圈 —")
+        self.draw()
 
     def fresh(self):
-        return self.sample and time.monotonic()-self.timestamp < 1.5 and self.app.online()
-
-    def sync_entry(self, event=None):
-        self.draw_slider()
-        self.draw()
+        return self.sample and time.monotonic()-self.timestamp<1.5 and self.app.online()
 
     def target(self):
         try:
-            number = float(self.value.get())
-            if 0 <= number <= 360:
-                return number
-        except ValueError:
-            pass
-        return None
-
-    def slide(self, event):
-        if not self.enabled or not self.fresh():
-            return
-        span = max(1, self.track.winfo_width()-32)
-        angle = min(360, max(0, (event.x-16)*360/span))
-        self.value.set(f"{angle:.1f}")
-        self.sync_entry()
-        if self.live.get():
-            self.send()
+            v=float(self.value.get())
+            if self.lo<=v<=self.hi: return v
+        except ValueError: pass
 
     def send(self):
-        if not self.fresh():
-            return
-        if self.sample.state == "FAULT" and self.sample.fields.get("canRetry") == "1":
-            self.app.link.target(f"RETRY{self.axis:02d}\r\n".encode(), self.axis)
-            return
-        if not self.enabled:
-            return
-        if self.target() is None:
-            self.note.config(text="请输入 0 到 360 之间的角度", fg=RED)
-            return
-        self.app.link.target(encode_target(self.target(), self.axis), self.axis)
+        if not self.fresh(): return
+        if self.sample.state=="FAULT" and self.sample.fields.get("canRetry")=="1":
+            self.app.link.target(f"RETRY{self.axis:02d}\r\n".encode(),self.axis)
+        elif self.enabled and self.target() is not None:
+            self.sync_entry()
+            self.app.link.target(encode_target(self.target(),self.axis),self.axis)
 
     def stop(self):
         self.live.set(False)
-        if self.app.online():
-            self.app.link.stop_motor(self.axis)
+        if self.app.online(): self.app.link.stop_motor(self.axis)
 
-    def receive(self, sample):
-        if self.sample and sample.ms < self.sample.ms:
+    def receive(self,s):
+        old=self.sample
+        reset=not old or s.ms<old.ms or old.state=="WAIT_FEEDBACK" or old.fields.get("ref")=="boot"
+        if reset or (s.rx=="marked" and old.fields.get("cmd")!=s.fields.get("cmd")):
             self.live.set(False)
             self.app.link.cancel_target(self.axis)
-            self.history.clear()
-        self.timestamp = time.monotonic()
-        self.sample = sample
-        raw = sample.fields.get("raw", "")
-        if raw.isdigit() and int(raw) < 16384:
-            angle = int(raw)*360/16384
-            self.single.config(text=f"电机单圈  {angle:.2f}°", fg=self.color)
-        self.history.append(sample.position)
-        fault = sample.state == "FAULT"
-        enabled = sample.state in ("DONE", "WAIT_DIRECTION", "TRACK", "SETTLING")
-        if not enabled:
-            self.live.set(False)
+            self.value.set(f"{max(self.lo,min(self.hi,s.position)):.1f}")
+            self.sync_entry()
+        self.timestamp=time.monotonic()
+        self.sample=s
+        f=s.fields
+        raw=f.get("raw","")
+        self.single.config(text=f"单圈 {int(raw)*360/16384:.2f}°" if raw.isdigit() else "单圈 —")
+        fault=s.state=="FAULT"
+        enabled=(s.state in ("DONE","WAIT_DIRECTION","TRACK","SETTLING") and
+                 f.get("home")!="1" and f.get("ref") not in ("boot","error") and
+                 not (self.axis>=3 and f.get("jaw")=="1"))
+        if not enabled and not (self.axis>=3 and f.get("jaw")=="1" and not fault):
             self.app.link.cancel_target(self.axis)
-        retry = fault and sample.fields.get("canRetry") == "1"
-        self.controls(enabled, retry)
-        name = STATES.get(sample.state, sample.state)
-        if sample.rx == "stopped" and sample.state == "DONE":
-            name = "已停止"
-        self.state.config(text="●  "+name, fg=RED if fault else MINT if enabled else GOLD)
-        if fault:
-            warning = "编码器反馈超时" if sample.reason == "startup_feedback_timeout" else sample.reason
-            if raw == "0" and sample.fields.get("status") == "00":
-                warning = "编码器读零 · " + warning
-            info = warning + ("  ·  复检后重新发目标" if retry else "  ·  请检查故障并重建零点")
-        elif sample.rx == "blocked":
-            info = "目标未接受，请检查反馈后重新发送"
-        elif self.target() is None:
-            info = "请输入 0 到 360 之间的角度"
-        else:
-            info = f"误差  {sample.target-sample.position:+.2f}°     ·     采样  {sample.fields.get('egap','—')} μs     ·     异常帧  {sample.fields.get('bad','—')}"
-        self.note.config(text=info, fg=RED if fault or sample.rx == "blocked" else MUTED)
+        if self.app.holding and self.app.active_key and (
+                KEYS[self.app.active_key][0]==self.axis or
+                (self.axis>=3 and KEYS[self.app.active_key][0]==34)):
+            self.value.set(f"{s.target:.2f}")
+            self.sync_entry()
+        self.controls(enabled,fault and f.get("canRetry")=="1")
+        name=STATES.get(s.state,s.state)
+        self.state.config(text="●  "+name,fg=RED if fault else MINT if enabled else GOLD)
+        self.metrics.config(text=f"目标 {s.target:.2f}°\n速度 {s.velocity:.1f}°/s\n输出 {s.output:.1f}%")
+        warn={"blocked":"目标未接受","jaw_skew":"联动偏差超限","jaw_fault":"联动故障",
+              "jaw_blocked":"联动目标超限或未静止","home_fault":"归零中断"}.get(s.rx)
+        if fault: warn=s.reason
+        self.note.config(text=warn or f"误差 {s.target-s.position:+.2f}°",fg=RED if warn else MUTED)
         self.draw()
 
-    def draw_slider(self, event=None):
-        c = self.track
+    def draw(self,event=None):
+        c=self.dial
         c.delete("all")
-        span = c.winfo_width()-32
-        if span < 1:
-            return
-        color = self.color if self.enabled else MUTED
-        x = 16+span*(self.target() or 0)/360
-        c.create_line(16, 12, span+16, 12, width=4, fill="#2a4055", capstyle="round")
-        c.create_line(16, 12, x, 12, width=4, fill=color, capstyle="round")
-        for i in range(5):
-            tick = 16+span*i/4
-            c.create_text(tick, 30, text=f"{90*i}°", font=(MONO,-12), fill=MUTED)
-        c.create_oval(x-7,5,x+7,19,fill=DARK,outline=color,width=3)
-
-    def draw(self, event=None):
-        c = self.dial
-        c.delete("all")
-        w, h = c.winfo_width(), c.winfo_height()
-        if h < 30 or w < 100:
-            return
-        s = self.sample
-        color = self.color if s else "#496077"
-        r = min(h*.48, w*.205, 110)
-        cx, cy = w*.225, h*.53
-        def point(deg, radius):
-            a = math.radians(225-.75*deg)
-            return cx+radius*math.cos(a), cy-radius*math.sin(a)
-        for i in range(61):
-            c.create_line(*point(i*6,r*.89), *point(i*6,r*(.99 if i%5==0 else .94)),
-                          fill=color if i%5==0 else "#35506a", width=2 if i%5==0 else 1)
-        radius = r*.79
-        bounds = (cx-radius, cy-radius, cx+radius, cy+radius)
-        c.create_arc(*bounds, start=225, extent=-270, style="arc", outline="#253c51", width=7)
+        w,h=c.winfo_width(),c.winfo_height()
+        r=min(w*.43,h*.48,91)
+        if r<12:return
+        x,y=w/2,h*.54
+        box=(x-r,y-r,x+r,y+r)
+        c.create_arc(*box,start=225,extent=-270,style="arc",width=5,outline=EDGE)
+        s=self.sample
         if s:
-            pos = max(0,min(360,s.position))
-            c.create_arc(*bounds, start=225, extent=-.75*pos, style="arc", outline=color, width=7)
-            x,y = point(pos,radius)
-            c.create_oval(x-4,y-4,x+4,y+4,fill=TEXT,outline=color,width=2)
-            c.create_line(*point(s.target,r*.68),*point(s.target,r*.88),fill=GOLD,width=3)
-        c.create_text(cx,cy-r*.18,text="输出轴角度",fill=MUTED,font=(FONT,-12))
-        c.create_text(cx,cy+r*.12,text=f"{s.position:.2f}°" if s else "—",
-                      fill=TEXT,font=(MONO,-max(15,int(r*.30)),"bold"))
-        c.create_text(cx,cy+r*.64,text="0 — 360°",fill=MUTED,font=(MONO,-11))
-        x0 = int(w*.45)
-        for i,(title,val,ink) in enumerate([
-                ("反馈目标",f"{s.target:.2f}°" if s else "—",GOLD),
-                ("轴速",f"{s.velocity:+.2f} °/s" if s else "—",TEXT),
-                ("输出",f"{s.output:+.1f} %" if s else "—",TEXT)]):
-            y = h*(.13+.19*i)
-            c.create_text(x0,y,anchor="w",text=title,fill=MUTED,font=(FONT,-14))
-            c.create_text(w-12,y,anchor="e",text=val,fill=ink,font=(MONO,-19,"bold"))
-        top, bottom = h*.67, h*.94
-        for i in range(4):
-            y = top+(bottom-top)*i/3
-            c.create_line(x0,y,w-12,y,fill=EDGE)
-        for i in range(11):
-            x = x0+(w-12-x0)*i/10
-            c.create_line(x,top,x,bottom,fill=EDGE)
-        if len(self.history)>1:
-            pts = []
-            for i,pos in enumerate(reversed(self.history)):
-                pts.extend((w-12-(w-12-x0)*i/99, bottom-(bottom-top)*max(0,min(360,pos))/360))
-            c.create_line(*pts, fill=color,width=2)
+            k=270/(self.hi-self.lo)
+            c.create_arc(*box,start=225+self.lo*k,extent=-s.position*k,style="arc",width=5,outline=self.color)
+            for a,color in ((0,MUTED),(s.target,GOLD),(s.position,self.color)):
+                t=math.radians(225-(a-self.lo)*k)
+                dx,dy=r*math.cos(t),-r*math.sin(t)
+                c.create_line(x+.86*dx,y+.86*dy,x+1.08*dx,y+1.08*dy,fill=color,width=3)
+        c.create_text(x,y,text=f"{s.position:.2f}°" if s else "—",fill=TEXT,
+                      font=(MONO,-max(13,int(r*.32)),"bold"))
+
+
+class JawBar:
+    """与单轴面板共享反馈。拖动只预览，每次点击只执行一步。"""
+    def __init__(self, app):
+        self.app = app
+        self.pending = 0
+        bar=app.left
+        self.values=[tk.DoubleVar(value=0) for _ in range(2)]
+        self.motion=[]
+        for p in app.panels[:2]:
+            row=tk.Frame(bar,bg=PANEL)
+            row.pack(fill="x",pady=(0,8))
+            label(row,NAMES[p.axis-1],16,TEXT,bold=True).pack(side="left")
+            b=button(row,"发送",p.send,EDGE,p.color)
+            b.pack(side="right")
+            self.motion.append(b)
+            label(row,"",16,p.color,MONO,textvariable=p.value).pack(side="right",padx=10)
+            track=tk.Frame(bar,bg=DARK)
+            track.pack(fill="x",pady=(0,16))
+            p.add_scale(track)
+        tk.Frame(bar,bg=EDGE,height=1).pack(fill="x",pady=(0,12))
+        label(bar,"夹爪联动   /   每次增量",16,MINT,bold=True).pack(anchor="w")
+        self.actions=[]
+        for i,words in enumerate((("闭合","张开"),("右偏","左偏"))):
+            row=tk.Frame(bar,bg=PANEL)
+            row.pack(fill="x",pady=(9,0))
+            for j,name in enumerate(words):
+                b=button(row,name,lambda i=i,j=j:self.select(i,1 if j else -1),EDGE,COLORS[2+i])
+                b.pack(side="right" if j else "left")
+                self.actions.append(b)
+            label(row,"",16,TEXT,MONO,textvariable=self.values[i]).pack(expand=True)
+            tk.Scale(bar,variable=self.values[i],from_=-5,to=5,resolution=.5,orient="horizontal",
+                     bg=PANEL,fg=TEXT,troughcolor=EDGE,activebackground=COLORS[2+i],highlightthickness=0,
+                     showvalue=False,bd=0,width=9,sliderlength=18,length=80).pack(fill="x",pady=4)
+            self.values[i].trace_add("write",self.refresh)
+        self.preview=label(bar,"",14,MUTED)
+        self.preview.pack(pady=7)
+        row=tk.Frame(bar,bg=PANEL)
+        row.pack(fill="x")
+        self.go=button(row,"执行一步",self.send,MINT,BG)
+        self.go.pack(side="left",expand=True,fill="x")
+        button(row,"双停",self.stop,"#382331",RED).pack(side="right",padx=(6,0))
+        self.refresh()
+
+    def select(self,i,sign):
+        self.values[1-i].set(0)
+        self.values[i].set(sign*(abs(self.values[i].get()) or 1))
+
+    def clear(self):
+        for v in self.values:
+            v.set(0)
+
+    def ready(self):
+        return all(p.fresh() and p.sample.state=="DONE" and p.enabled and p.sample.fields.get("jaw")=="0"
+                   and abs(p.sample.velocity)<=1.5 for p in self.app.panels[2:])
+
+    def refresh(self,*_):
+        g,y = [v.get() for v in self.values]
+        valid = 0.5 <= abs(g)+abs(y) <= 5
+        ready = self.ready() and time.monotonic() >= self.pending
+        for p,b in zip(self.app.panels,self.motion):
+            b.config(state="normal" if p.enabled and p.fresh() else "disabled")
+        if not ready:
+            text = "等待两轴就绪"
+        elif any(abs(p.sample.position+d)>80 for p,d in zip(self.app.panels[2:],(g+y,g-y))):
+            text = f"M3 {g+y:+.1f}°  M4 {g-y:+.1f}°"
+            valid = False
+        elif abs(g)+abs(y)>5:
+            text = f"M3 {g+y:+.1f}°  M4 {g-y:+.1f}°"
+        else:
+            text = f"M3 {g+y:+.1f}°  M4 {g-y:+.1f}°"
+        self.preview.config(text=text,fg=TEXT if ready and valid else GOLD)
+        self.go.config(state="normal" if valid and ready else "disabled",
+                       bg=MINT if valid and ready else EDGE)
+
+    def send(self):
+        if not self.ready() or time.monotonic() < self.pending:
+            return
+        g,y=(v.get() for v in self.values)
+        if any(abs(p.sample.position+d)>80 for p,d in zip(self.app.panels[2:],(g+y,g-y))): return
+        try:
+            data = encode_jaw(*(v.get() for v in self.values))
+        except ValueError:
+            return
+        for p in self.app.panels[2:]:
+            p.live.set(False)
+        self.pending = time.monotonic()+.4
+        self.app.link.target(data,34)
+        self.clear()
+
+    def stop(self):
+        self.clear()
+        for p in self.app.panels[2:]:
+            p.stop()
 
 
 class Dashboard:
@@ -260,8 +321,8 @@ class Dashboard:
         self.root = root
         root.title("AXIS / 04    四轴运动控制台")
         root.configure(bg=BG)
-        root.geometry(f"{min(1280,root.winfo_screenwidth()-36)}x{min(888,root.winfo_screenheight()-88)}")
-        root.minsize(980, 690)
+        root.geometry(f"{min(1260,root.winfo_screenwidth()-36)}x{min(740,root.winfo_screenheight()-88)}")
+        root.minsize(1060, 690)
         self.link = None
         self.logs = deque(maxlen=600)
         self.log_window = None
@@ -297,16 +358,202 @@ class Dashboard:
         self.status = label(footer,"●  未连接",14,MUTED)
         self.status.pack(side="left")
         button(footer,"串口日志",self.show_log).pack(side="right")
-        label(footer,"输出轴  0–360°    /    上电位置为零点    /    减速比 107:1",13,MUTED).pack(side="right",padx=20)
-        body = tk.Frame(root,bg=BG)
-        body.pack(expand=True,fill="both",padx=16)
-        for i in range(2):
-            body.grid_columnconfigure(i,weight=1,uniform="column")
-            body.grid_rowconfigure(i,weight=1,uniform="row")
-        self.panels = [AxisPanel(self,body,i) for i in range(1,5)]
+        self.reference = label(footer,"等待位置反馈",13,GOLD)
+        self.reference.pack(side="right",padx=16)
+        body=tk.Frame(root,bg=BG)
+        body.pack(fill="both",expand=True,padx=19)
+        body.grid_rowconfigure(1,weight=1)
+        body.grid_columnconfigure(0,weight=34,uniform="layout")
+        body.grid_columnconfigure(1,weight=66,uniform="layout")
+        label(body,"01    末端控制",16,MINT,bold=True).grid(row=0,column=0,sticky="w",padx=5,pady=8)
+        label(body,"02    单轴监测与调整    /    输出轴角度",16,MUTED,bold=True).grid(row=0,column=1,sticky="w",padx=5,pady=8)
+        self.left=tk.Frame(body,bg=PANEL,padx=17,pady=15)
+        self.left.grid(row=1,column=0,sticky="nsew",padx=(4,10))
+        right=tk.Frame(body,bg=BG)
+        right.grid(row=1,column=1,sticky="nsew")
+        right.grid_rowconfigure(0,weight=1)
+        for i in range(4): right.grid_columnconfigure(i,weight=1,uniform="column")
+        self.panels=[AxisPanel(self,right,i) for i in range(1,5)]
+        self.jaw=JawBar(self)
+        self.speed=tk.IntVar(root,100)
+        self.speed_until=0
+        row=tk.Frame(self.left,bg=PANEL)
+        row.pack(fill="x",pady=(12,0))
+        label(row,"四轴速度",15,MINT,bold=True).pack(side="left")
+        self.speed_text=label(row,"等待反馈",14,MUTED)
+        self.speed_text.pack(side="right")
+        self.speed_bar=tk.Scale(self.left,variable=self.speed,from_=25,to=150,resolution=5,
+            orient="horizontal",bg=PANEL,troughcolor=EDGE,activebackground=MINT,
+            highlightthickness=0,showvalue=False,bd=0,width=12,sliderlength=22,
+            command=self.change_speed,state="disabled")
+        self.speed_bar.pack(fill="x",pady=6)
+        label(self.left,"25%      原速 100%      150%",12,MUTED).pack(fill="x")
+        actions=tk.Frame(body,bg=BG)
+        actions.grid(row=2,column=0,columnspan=2,sticky="ew",pady=(10,0),padx=4)
+        self.mark=button(actions,"记录当前为零位",lambda:self.reference_action(False))
+        self.home=button(actions,"全部回零",lambda:self.reference_action(True),"#403321",GOLD)
+        self.mark.pack(side="left")
+        self.home.pack(side="left",padx=8)
+        self.keys_on=False
+        self.active_key=None
+        self.holding=False
+        self.repeat_timer=None
+        self.key_until=0
+        self.key_btn=button(actions,"键盘控制 · 关",self.toggle_keys,EDGE,TEXT)
+        self.key_btn.pack(side="left",padx=(6,10))
+        label(actions,"W/S 俯仰   A/D 左右   Q/E 开合   1/2 正反转   ·   点按 2°   长按连续   Esc 停止",13,MUTED).pack(side="left")
+        self.ime_contexts={}
+        self.key_note=label(footer,"",13,MINT)
+        self.key_note.pack(side="left",padx=16)
+        root.bind("<KeyPress>",self.key_press)
+        root.bind("<KeyRelease>",self.key_release)
+        root.bind("<FocusOut>",self.focus_out)
+        self.update_reference()
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.bind("<Escape>",lambda e:self.stop_all())
         self.timer = root.after(40,self.poll)
+
+    def change_speed(self,value):
+        if not self.online() or str(self.speed_bar["state"])!="normal": return
+        pct=int(float(value))
+        self.link.set_speed(pct)
+        self.speed_until=time.monotonic()+.35
+        self.speed_text.config(text=f"{pct}%  调节中",fg=GOLD)
+
+    def show_speed(self,field):
+        if not field or not field.isdigit() or not 25<=int(field)<=150:
+            self.speed_bar.config(state="disabled")
+            self.speed_text.config(text="需升级固件",fg=MUTED)
+            return
+        self.speed_bar.config(state="normal")
+        if time.monotonic()<self.speed_until: return
+        pct=int(field)
+        if self.speed.get()!=pct: self.speed.set(pct)
+        self.speed_text.config(text=f"{pct}%  ·  上限 {pct*.6:g}°/s",fg=MINT)
+
+    def keys_off(self):
+        for hwnd,context in self.ime_contexts.items():
+            associate_ime(hwnd,context)
+        self.ime_contexts.clear()
+        self.key_note.config(text="")
+        self.keys_on=False
+        self.end_key(cancel=True)
+        self.key_btn.config(text="键盘控制 · 关",bg=EDGE,fg=TEXT)
+
+    def toggle_keys(self):
+        if self.keys_on:
+            self.keys_off()
+        elif self.online():
+            self.root.focus_set()
+            # Temporarily bypass composition only on this Tk window.
+            if sys.platform=="win32":
+                for hwnd in {self.root.winfo_id(),int(self.root.wm_frame(),0)}:
+                    if hwnd:
+                        self.ime_contexts[hwnd]=associate_ime(hwnd,None)
+            self.keys_on=True
+            self.key_note.config(text="等待按键")
+            self.key_btn.config(text="键盘控制 · 开",bg=MINT,fg=BG)
+
+    def focus_out(self,event):
+        if self.keys_on:
+            self.root.after_idle(self.check_focus)
+
+    def check_focus(self):
+        w=self.root.focus_displayof()
+        if w is None or w.winfo_toplevel()!=self.root or isinstance(w,(tk.Entry,ttk.Entry,tk.Text,ttk.Combobox)):
+            self.keys_off()
+
+    def end_key(self,cancel=False):
+        if self.repeat_timer is not None:
+            self.root.after_cancel(self.repeat_timer)
+            self.repeat_timer=None
+        key=self.active_key
+        self.active_key=None
+        if key and self.online() and (self.holding or cancel):
+            if self.keys_on: self.key_note.config(text=f"{key.upper()}  已请求停止")
+            axis=KEYS[key][0]
+            if axis==34: self.jaw.stop()
+            else: self.link.stop_motor(axis)
+        self.holding=False
+
+    def repeat_key(self):
+        self.repeat_timer=None
+        key=self.active_key
+        if not key: return
+        axis=KEYS[key][0]
+        group=self.panels[2:] if axis==34 else [self.panels[axis-1]]
+        if not self.keys_on or not self.online() or not all(
+                p.fresh() and p.sample.fields.get("jog")=="1" and
+                p.sample.state in ("DONE","TRACK","WAIT_DIRECTION","SETTLING")
+                and p.sample.fields.get("home")!="1" for p in group):
+            self.end_key(cancel=True)
+            return
+        self.key_note.config(text=f"{key.upper()}  长按")
+        self.holding=True
+        self.link.target(f"HOLD {key}\r\n".encode(),axis)
+        self.repeat_timer=self.root.after(100,self.repeat_key)
+
+    def key_release(self,event):
+        if self.active_key==motion_key(event): self.end_key()
+
+    def key_press(self,event):
+        key=motion_key(event)
+        if not self.keys_on or key not in KEYS or event.state & SHORTCUT_MASK:
+            return
+        if isinstance(event.widget,(tk.Entry,ttk.Entry,tk.Text,ttk.Combobox)):
+            return
+        if self.active_key: return "break"
+        self.key_note.config(text=f"{key.upper()}  等待就绪")
+        if not self.online() or time.monotonic()<self.key_until: return "break"
+        axis=KEYS[key][0]
+        group=self.panels[2:] if axis==34 else [self.panels[axis-1]]
+        if not all(p.fresh() and p.enabled and p.sample.state=="DONE" and
+                   abs(p.sample.velocity)<=.25 for p in group): return "break"
+        action=jog_target(key,[p.sample.position if p.sample else 0 for p in self.panels])
+        if action is None:
+            self.key_note.config(text=key.upper())
+            return "break"
+        _,target=action
+        if axis==34:
+            if not self.jaw.ready() or time.monotonic()<self.jaw.pending: return "break"
+            self.link.target(encode_jaw(*target),34)
+            self.jaw.clear()
+            self.jaw.pending=time.monotonic()+.4
+        else:
+            panel=group[0]
+            panel.value.set(f"{target:.2f}")
+            panel.sync_entry()
+            panel.send()
+        self.key_until=time.monotonic()+.25
+        self.key_note.config(text=f"{key.upper()}  点按")
+        self.active_key=key
+        self.repeat_timer=self.root.after(250,self.repeat_key)
+        return "break"
+
+    def update_reference(self):
+        fresh=all(p.fresh() for p in self.panels)
+        refs={p.sample.fields.get("ref") for p in self.panels} if fresh else set()
+        ref=next(iter(refs)) if len(refs)==1 else None
+        homing=fresh and any(p.sample.fields.get("home")=="1" for p in self.panels)
+        ready=ref in ("unset","lost","saved") and not homing and all(
+            p.enabled and p.sample.state=="DONE" and abs(p.sample.velocity)<=.25 for p in self.panels)
+        self.mark.config(state="normal" if ready else "disabled")
+        self.home.config(state="normal" if ready and ref=="saved" else "disabled")
+        text="正在全部回零" if homing else REF.get(ref,"等待零位反馈")
+        self.reference.config(text=text,fg=MINT if ref=="saved" else GOLD)
+
+    def reference_action(self,home):
+        self.keys_off()
+        self.update_reference()
+        btn=self.home if home else self.mark
+        if str(btn["state"])!="normal": return
+        msg="将驱动四轴返回记录的零位。请确认机构行程无干涉。" if home else "将当前四轴位置记录为 0°，覆盖原零位。电机保持静止。"
+        if not messagebox.askokcancel(btn["text"],msg,parent=self.root):return
+        self.update_reference()
+        if str(btn["state"])!="normal": return
+        self.jaw.clear()
+        for panel in self.panels: panel.live.set(False)
+        self.link.target(b"HOME\r\n" if home else b"MARKZERO\r\n",0)
 
     def refresh(self):
         ports = sorted(list_ports.comports(),key=lambda p:(p.vid!=0x1a86,p.device))
@@ -319,6 +566,9 @@ class Dashboard:
         return self.link and self.link.connected and not self.closing
 
     def toggle(self):
+        self.keys_off()
+        self.speed_bar.config(state="disabled")
+        self.speed_text.config(text="等待反馈",fg=MUTED)
         if self.link:
             self.closing = True
             self.toggle_btn.config(state="disabled")
@@ -337,6 +587,8 @@ class Dashboard:
         self.link.start()
 
     def stop_all(self):
+        self.keys_off()
+        self.jaw.clear()
         for panel in self.panels:
             panel.live.set(False)
         if self.online():
@@ -381,6 +633,10 @@ class Dashboard:
         for panel in self.panels:
             sample = parse_feedback(line,panel.axis)
             if sample and sample.fields.get("axis")==f"{panel.axis:02d}":
+                if "ref" not in sample.fields:
+                    panel.reset("需升级固件")
+                    return
+                if panel.axis==1: self.show_speed(sample.fields.get("speed"))
                 panel.receive(sample)
                 return
 
@@ -394,7 +650,9 @@ class Dashboard:
             if kind == "line" and self.online():
                 self.receive(data)
             elif kind == "closed":
+                self.keys_off()
                 self.link = None
+                self.jaw.clear()
                 self.closing = False
                 self.port.config(state="readonly")
                 self.toggle_btn.config(text="连接",bg=MINT,fg=BG,state="normal")
@@ -405,6 +663,7 @@ class Dashboard:
         if self.online():
             for panel in self.panels:
                 if panel.sample and not panel.fresh():
+                    self.keys_off()
                     panel.stop()
                     panel.reset("反馈超时")
             count = sum(bool(p.fresh()) for p in self.panels)
@@ -413,9 +672,12 @@ class Dashboard:
                                    fg=MINT if count==4 else GOLD)
             elif time.monotonic()-self.started > 2 and "固件" not in self.status["text"]:
                 self.status.config(text="未收到反馈，请检查 J1 串口和波特率",fg=GOLD)
+        self.update_reference()
+        self.jaw.refresh()
         self.timer = self.root.after(40,self.poll)
 
     def close(self):
+        self.keys_off()
         self.root.after_cancel(self.timer)
         if self.link:
             self.link.close_link()

@@ -9,8 +9,12 @@ class PositionServo {
 public:
     enum State { WAIT_FEEDBACK, TRACK, WAIT_DIRECTION, SETTLING, DONE, FAULT, SERVO_DISABLED };
     void begin(AbsEncoder *enc, BldcMotor *mot);
+    void setAxisIndex(uint8_t index) { _axisIndex = index; }
     void setTargetDeg(float deg); // Same startup zero for all legs; DONE can accept the next target.
-    void update();
+    void update(bool waitPartner = false, float pathScale = 1.0f, float speedScale = 1.0f);
+    // Only called by the control task while all four axes are stationary.
+    void restorePosition(float pos);
+    void afterStationaryWrite() { _afterWrite = true; }
     void disable();
     void stopMotion(); // 停止运动但保留上电零点，下一条目标指令可继续；不解除故障。
     bool clearFault();   // Recover only while the established position reference is still trusted.
@@ -30,6 +34,10 @@ public:
     const char *stateName() const;
     const char *faultReason() const { return _faultReason; }
 private:
+    uint8_t _axisIndex = 0;
+    bool _checkingReverse = false;
+    uint32_t _reverseSince = 0;
+    float _reversePeak = 0, _reverseSign = 0;
     AbsEncoder *_enc = nullptr;
     BldcMotor *_mot = nullptr;
     State _state = SERVO_DISABLED;
@@ -40,6 +48,7 @@ private:
     float _signedVelRef = 0, _velocityError = 0, _piDuty = 0;
     uint32_t _armedGapSkips = 0, _outputCuts = 0, _sampleGapUs = 0;
     AbsEncoder::ReadFailure _faultRead;
+    bool _afterWrite = false;
     bool _sampleInit = false, _dirCCW = false, _pendingCCW = false;
     bool _healthyTiming = false, _settleTiming = false, _stoppedTiming = false;
     bool _inTol = false;                 // 迟滞: 已在容差内

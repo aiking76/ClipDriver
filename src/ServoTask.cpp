@@ -9,6 +9,7 @@
 
 #include "AxisPins.h"
 #include <SPI.h>
+#include <Preferences.h>
 #include <esp_timer.h>
 
 struct Axis {
@@ -22,14 +23,104 @@ struct Axis {
     float requested = 0;
 };
 static Axis channels[axisCount];
-static QueueHandle_t telemetry;
+static QueueHandle_t telemetry, jawQueue, referenceQueue, jogQueue;
+static QueueHandle_t speedQueue;
+static int speedPct = 100;  // owned by servoControlTask, reset at boot
+static char heldKey;
+static uint32_t lastJog;
+enum RefCmd : uint8_t { MARK, HOME };
+static bool returning = false;
+static bool inRange(int i, float value) {
+    return isfinite(value) && fabsf(value) <= servoLimitDeg[i];
+}
+
+// One NVS blob commits all four axes together. Keep the last resting position,
+// never a requested target. An interrupted move cannot be unwrapped reliably.
+struct Rest {
+    uint32_t version;
+    float pos[4];
+    uint16_t raw[4];
+    uint8_t marked, moving;
+};
+static Preferences prefs;
+static Rest rest = {};
+static bool bootChecked, dirty, marked, uncertain, storageOK;
+static uint32_t quietSince;
+static const char *refState() {
+    if (!storageOK) return "error";
+    if (!bootChecked) return "boot";
+    if (uncertain) return "lost";
+    if (dirty) return marked ? "saving" : "temporary";
+    return marked ? "saved" : "unset";
+}
+static bool quiet() {
+    for (auto &a : channels)
+        if (!a.servo.inPosition() || fabsf(a.servo.velDps()) > 0.25f ||
+            a.encoder.badFrames() || !a.encoder.magnetOk()) return false;
+    return true;
+}
+static bool storeRest(bool moving, bool zero = false) {
+    Rest next = {1};
+    next.moving = moving;
+    next.marked = marked || zero;
+    for (int i=0; i<4; ++i) {
+        next.pos[i] = zero ? 0 : channels[i].servo.posDeg();
+        next.raw[i] = channels[i].encoder.raw();
+    }
+    storageOK = prefs.putBytes("rest", &next, sizeof(next)) == sizeof(next);
+    for (auto &a : channels) a.servo.afterStationaryWrite();
+    if (!storageOK) return false;
+    rest = next;
+    dirty = moving;
+    quietSince = 0;
+    return true;
+}
+static bool allowMotion() {
+    if (!bootChecked || !storageOK) return false;
+    if (dirty) return true;
+    return quiet() && storeRest(true);
+}
+static void verifyBoot() {
+    if (bootChecked || !quiet()) return;
+    bootChecked = true;
+    if (!rest.version) {
+        // Temporary coordinates only. A first boot is never a mechanical mark.
+        if (storageOK && !uncertain) storeRest(false);
+        return;
+    }
+    uncertain = uncertain || rest.version != 1 || rest.moving;
+    float positions[4];
+    for (int i=0; i<4; ++i) {
+        int d = int(channels[i].encoder.raw()) - int(rest.raw[i]);
+        if (d > 8192) d -= 16384;
+        if (d < -8192) d += 16384;
+        float shift = ENC_DIR_SIGN * d * (360.0f / (16384.0f * ENC_GEAR_RATIO));
+        positions[i] = rest.pos[i] + shift;
+        if (fabsf(shift) > .1f || !isfinite(positions[i]) || fabsf(positions[i]) > 361)
+            uncertain = true;
+    }
+    if (uncertain) return;
+    marked = rest.marked;
+    for (int i=0; i<4; ++i) channels[i].servo.restorePosition(positions[i]);
+}
 
 struct Command {
     enum Type { TARGET, STOP, RETRY } type;
     float degrees;
 };
 
+// JAW G Y：一次性输出轴增量，单位度。仅供脱开器械的台架标定。
+struct JawStep { float g, y; };
+struct JawMotion {
+    bool active, preparing;
+    float start[2], ratio[2];
+};
+static JawMotion jaw;
+static constexpr float jawSkewLimit = 1.0f;  // 台架轨迹偏差阈值，非力矩限制
+
 struct Snapshot {
+    bool linked, homing;
+    const char *reference;
     uint32_t ms, count, bad, badTotal, gap, raw;
     float pos, target, velocity, duty, requested;
     bool canRetry;
@@ -37,7 +128,7 @@ struct Snapshot {
     uint8_t frm[3];                  // 故障那一拍冻结的三帧原始字节 hi1/lo/hi2
     const char *state, *reason, *rx;
 };
-struct Frame { Snapshot data[axisCount]; };
+struct Frame { int speed; Snapshot data[axisCount]; };
 
 static bool parseCommand(const char *s, uint8_t *motorOut, float *degOut)
 {
@@ -63,6 +154,39 @@ static bool parseCommand(const char *s, uint8_t *motorOut, float *degOut)
 // Discard old slider targets on STOP. A retry only validates feedback, never moves.
 static void dispatch(const char *line)
 {
+    // Speed alone never starts a move or refreshes the HOLD timeout.
+    if (!strncmp(line,"SPEED ",6)) {
+        char *end;
+        long value = strtol(line+6,&end,10);
+        if (!*end && value>=25 && value<=150) {
+            int pct = int(value);
+            xQueueOverwrite(speedQueue,&pct);
+        }
+        return;
+    }
+    // HOLD only extends an already accepted step. STOP cancels pending repeats.
+    if (!strncmp(line,"HOLD ",5) && strlen(line)==6 && strchr("12wsadqe",line[5])) {
+        xQueueOverwrite(jogQueue,line+5);
+        return;
+    }
+    xQueueReset(jogQueue);
+    if (!strcmp(line, "MARKZERO") || !strcmp(line, "HOME")) {
+        RefCmd action = !strcmp(line, "HOME") ? HOME : MARK;
+        xQueueOverwrite(referenceQueue, &action);
+        return;
+    }
+    if (!strncmp(line, "JAW ", 4)) {
+        char *end;
+        JawStep step;
+        step.g = strtof(line + 4, &end);
+        if (end == line + 4 || *end != ' ') return;
+        const char *second = end + 1;
+        step.y = strtof(second, &end);
+        if (end == second || *end || !isfinite(step.g) || !isfinite(step.y)) return;
+        float span = fabsf(step.g) + fabsf(step.y);
+        if (span >= 0.5f && span <= 5.001f) xQueueOverwrite(jawQueue, &step);
+        return;
+    }
     Command cmd = {};
     uint8_t id = 0;
     if (!strcasecmp(line, "STOP")) {
@@ -74,9 +198,11 @@ static void dispatch(const char *line)
         id = suffix[1] - '0';
         cmd.type = retry ? Command::RETRY : Command::STOP;
     } else if (!parseCommand(line, &id, &cmd.degrees) ||
-               cmd.degrees < SERVO_TARGET_MIN_DEG || cmd.degrees > SERVO_TARGET_MAX_DEG) {
+               !inRange(id-1,cmd.degrees)) {
         return;
     }
+    if (!id || id >= 3) xQueueReset(jawQueue);
+    xQueueReset(referenceQueue);
     for (uint8_t i = 0; i < axisCount; ++i) {
         if (id && id != i + 1) continue;
         auto queue = channels[i].commands;
@@ -135,6 +261,121 @@ static void handleCommand(Axis &axis, const Command &cmd)
     }
 }
 
+static void stopJaw(const char *reason)
+{
+    if (returning) {
+        channels[0].servo.stopMotion();
+        channels[1].servo.stopMotion();
+        returning = false;
+    }
+    jaw.active = false;
+    xQueueReset(jawQueue);
+    for (int i : {2,3}) {
+        channels[i].servo.stopMotion();
+        channels[i].rx = reason;
+    }
+}
+
+static void beginJaw(JawStep step, bool home=false)
+{
+    const float delta[] = {home ? -channels[2].servo.posDeg() : step.g + step.y,
+                           home ? -channels[3].servo.posDeg() : step.g - step.y};
+    const float span = fmaxf(fabsf(delta[0]), fabsf(delta[1]));
+    for (int j = 0; j < 2; ++j) {
+        auto &s = channels[j+2].servo;
+        jaw.start[j] = s.posDeg();
+        if (!inRange(j+2,jaw.start[j] + delta[j])) return; // 两侧都不动
+        if (!s.inPosition() || fabsf(s.velDps()) > SERVO_STOP_VEL_DPS) {
+            channels[2].rx = channels[3].rx = "jaw_blocked";
+            return;
+        }
+    }
+    if (!allowMotion()) return;
+    jaw.active = jaw.preparing = true;
+    for (int j = 0; j < 2; ++j) {
+        jaw.ratio[j] = span > 0 ? delta[j] / span : 0;
+        handleCommand(channels[j+2], {Command::TARGET, jaw.start[j] + delta[j]});
+    }
+}
+
+static void checkJaw()
+{
+    auto &a = channels[2].servo;
+    auto &b = channels[3].servo;
+    for (auto *s : {&a, &b}) {
+        if (s->state() == PositionServo::FAULT || s->state() == PositionServo::SERVO_DISABLED) {
+            stopJaw("jaw_fault");
+            return;
+        }
+    }
+    // 在共同直线路径上，两路位移应与指令增量成比例。零行程也无需做除法。
+    float skew = (a.posDeg()-jaw.start[0])*jaw.ratio[1] -
+                 (b.posDeg()-jaw.start[1])*jaw.ratio[0];
+    if (fabsf(skew) > jawSkewLimit) stopJaw("jaw_skew");
+    else if (a.inPosition() && b.inPosition()) jaw.active = false;
+    else jaw.preparing = a.state()==PositionServo::WAIT_DIRECTION ||
+                         b.state()==PositionServo::WAIT_DIRECTION;
+}
+
+static int jogAxis(char key) {
+    return key=='1'||key=='2' ? 0 : key=='w'||key=='s' ? 1 : 2;
+}
+
+static void endJog() {
+    int i = jogAxis(heldKey);
+    heldKey = 0;
+    if (i==2) stopJaw("stopped");
+    else handleCommand(channels[i],{Command::STOP,0});
+}
+
+// One heartbeat moves the reference forward by up to 2 degrees. Bound the
+// lead while waiting for a direction change. Do not reset the jaw path origin.
+static void extendJog(char key) {
+    const int first=jogAxis(key);
+    const int count=first==2 ? 2 : 1;
+    if (returning || (heldKey && key!=heldKey) || (first==2 && !jaw.active)) return;
+    float sign=strchr("1waq",key) ? 1.f : -1.f;
+    float dirs[]={sign, (key=='a'||key=='d') ? -sign : sign};
+    float step=2.f * speedPct / 100.f;
+    for (int j=0;j<count;++j) {
+        auto &axis=channels[first+j];
+        auto &s=axis.servo;
+        if (strcmp(axis.rx,"accepted") || (s.state()!=PositionServo::TRACK &&
+            s.state()!=PositionServo::WAIT_DIRECTION && s.state()!=PositionServo::SETTLING)) return;
+        if (first==2 && fabsf(jaw.ratio[j]-dirs[j])>.001f) return;
+        float lead=dirs[j]*(s.targetDeg()-s.posDeg());
+        if (lead < -.4f) return;
+        step=fminf(step, fminf(10.f-lead,servoLimitDeg[first+j]-dirs[j]*s.targetDeg()));
+    }
+    heldKey=key;
+    lastJog=millis();
+    if (step<.01f) return;
+    for (int j=0;j<count;++j) {
+        auto &axis=channels[first+j];
+        handleCommand(axis,{Command::TARGET,axis.servo.targetDeg()+dirs[j]*step});
+    }
+}
+
+static void referenceCommand(RefCmd cmd) {
+    if (!bootChecked || !quiet() || !storageOK || returning || jaw.active) return;
+    if (cmd == MARK) {
+        if (!storeRest(false,true)) return;
+        marked = true;
+        uncertain = false;
+        for (auto &a : channels) {
+            a.servo.restorePosition(0);
+            a.requested = 0;
+            a.rx = "marked";
+            ++a.count;
+        }
+    } else if (marked && !uncertain && allowMotion()) {
+        beginJaw({},true);
+        if (!jaw.active) return;
+        returning = true;
+        for (int i=0;i<2;++i) handleCommand(channels[i],{Command::TARGET,0});
+    }
+}
+
 // One complete frame per update, so a busy logger cannot starve a particular axis.
 static void servoLogTask(void *)
 {
@@ -145,13 +386,13 @@ static void servoLogTask(void *)
             const auto &s = frame.data[i];
             DbgSerial.printf("[SERVO] %lu %s axis=%02u pos=%.2f target=%.2f vel=%.2f out=%.1f%% "
                              "reason=%s rx=%s requested=%.2f canRetry=%u cmd=%lu bad=%lu badT=%lu egap=%lu raw=%lu status=%02X "
-                             "frm=%02X,%02X,%02X axes=4\n",
+                             "frm=%02X,%02X,%02X axes=4 jaw=%u ref=%s home=%u jog=1 speed=%d\n",
                              (unsigned long)s.ms, s.state, unsigned(i+1), s.pos, s.target,
                              s.velocity, s.duty, s.reason, s.rx, s.requested, unsigned(s.canRetry),
                              (unsigned long)s.count, (unsigned long)s.bad, (unsigned long)s.badTotal,
                              (unsigned long)s.gap,
                              (unsigned long)s.raw, unsigned(s.status),
-                             unsigned(s.frm[0]), unsigned(s.frm[1]), unsigned(s.frm[2]));
+                             unsigned(s.frm[0]), unsigned(s.frm[1]), unsigned(s.frm[2]), unsigned(s.linked), s.reference, unsigned(s.homing), frame.speed);
         }
     }
 }
@@ -171,14 +412,80 @@ static void servoControlTask(void *)
     }
     uint32_t lastLog = millis();
     for (;;) {
-        for (auto &axis : channels) {
+        // 同一拍先处理命令，再采样控制。独立调试与联动不可同时接管 M3/M4。
+        verifyBoot();
+        xQueueReceive(speedQueue,&speedPct,0);
+        RefCmd action;
+        bool hasRef = xQueueReceive(referenceQueue,&action,0) == pdTRUE;
+        JawStep step;
+        bool pending = xQueueReceive(jawQueue, &step, 0) == pdTRUE;
+        char repeat = 0;
+        xQueueReceive(jogQueue,&repeat,0);
+        if (heldKey && millis()-lastJog>350) { endJog(); repeat=0; }
+        if (heldKey && (hasRef || pending)) endJog();
+        const bool wasLinked = jaw.active;
+        const bool wasReturning = returning;
+        if (returning) pending = false;
+        for (int i=0; i<axisCount; ++i) {
             Command cmd;
-            if (xQueueReceive(axis.commands, &cmd, 0) == pdTRUE) handleCommand(axis, cmd);
+            if (xQueueReceive(channels[i].commands, &cmd, 0) != pdTRUE) continue;
+            hasRef = false;
+            repeat = 0;
+            if (heldKey && (i==jogAxis(heldKey) || (i==3 && jogAxis(heldKey)==2))) {
+                endJog();
+            }
+            if (wasReturning) {
+                if (cmd.type == Command::STOP) stopJaw("stopped");
+                continue;
+            }
+            if (cmd.type == Command::RETRY && channels[i].servo.canClearFault()) {
+                marked = false;
+                uncertain = true;
+            }
+            if (i >= 2) {
+                pending = false;
+                if (wasLinked) {
+                    if (cmd.type == Command::STOP) stopJaw("stopped");
+                    continue;
+                }
+            }
+            if (cmd.type == Command::TARGET && !allowMotion()) {
+                channels[i].rx = "blocked";
+                continue;
+            }
+            handleCommand(channels[i], cmd);
+        }
+        if (hasRef && !pending) referenceCommand(action);
+        else if (pending && !jaw.active) beginJaw(step);
+        else if (repeat) extendJog(repeat);
+        const float scale = (returning && speedPct>100 ? 100 : speedPct) / 100.f;
+        for (int i=0; i<axisCount; ++i) {
+            auto &axis = channels[i];
             bool latched = axis.servo.state() == PositionServo::FAULT;
-            axis.servo.update();
+            if (i >= 2 && jaw.active) {
+                axis.servo.update(jaw.preparing, fabsf(jaw.ratio[i-2]), scale);
+                if (axis.servo.state() == PositionServo::FAULT) stopJaw("jaw_fault");
+            } else axis.servo.update(false, 1.f, scale);
             if (!latched) axis.status = axis.encoder.regS();
         }
+        if (jaw.active) checkJaw();
+        if (heldKey) {
+            int i=jogAxis(heldKey);
+            auto state=channels[i].servo.state();
+            if ((i==2 && !jaw.active) || (i<2 && (state==PositionServo::DONE ||
+                state==PositionServo::FAULT || state==PositionServo::SERVO_DISABLED))) heldKey=0;
+        }
+        if (returning) {
+            for (auto &a : channels)
+                if (a.servo.state()==PositionServo::FAULT || a.servo.state()==PositionServo::SERVO_DISABLED)
+                    stopJaw("home_fault");
+            if (quiet()) returning = false;
+        }
         uint32_t now = millis();
+        if (dirty && storageOK && !uncertain && !returning && !jaw.active && quiet()) {
+            if (!quietSince) quietSince = now;
+            if (now - quietSince >= 500) storeRest(false);
+        } else quietSince = 0;
         if (now - lastLog >= 100) {
             Frame frame;
             for (uint8_t i = 0; i < axisCount; ++i) {
@@ -186,13 +493,14 @@ static void servoControlTask(void *)
                 auto &s = axis.servo;
                 auto &enc = axis.encoder;
                 const auto fr = s.faultReadFailure();
-                frame.data[i] = {now, axis.count, enc.badFrames(), enc.badTotal(),
+                frame.data[i] = {jaw.active, returning, refState(), now, axis.count, enc.badFrames(), enc.badTotal(),
                     enc.lastGapUs(), enc.raw(),
                     s.posDeg(), s.targetDeg(), s.velDps(), s.outPct(), axis.requested,
                     s.canClearFault(), axis.status,
                     {fr.hi1, fr.lo, fr.hi2},
                     s.stateName(), s.faultReason(), axis.rx};
             }
+            frame.speed = speedPct;
             xQueueOverwrite(telemetry, &frame);
             lastLog = now;
         }
@@ -205,8 +513,15 @@ static void servoControlTask(void *)
 
 void ServoTask_Start()
 {
+    storageOK = prefs.begin("axis04", false);
+    if (storageOK && prefs.isKey("rest") && prefs.getBytes("rest",&rest,sizeof(rest)) != sizeof(rest))
+        uncertain = true;
+    speedQueue = xQueueCreate(1,sizeof(int));
+    jogQueue = xQueueCreate(1,sizeof(char));
+    referenceQueue = xQueueCreate(1,sizeof(RefCmd));
     telemetry = xQueueCreate(1, sizeof(Frame));
-    if (!telemetry) { DbgSerial.println("[ERROR] telemetry queue"); return; }
+    jawQueue = xQueueCreate(1, sizeof(JawStep));
+    if (!speedQueue || !jogQueue || !referenceQueue || !jawQueue || !telemetry) { DbgSerial.println("[ERROR] telemetry queue"); return; }
 #if !ENC_USE_SOFT_SPI
     SPI.begin(ENC_SCK_PIN, axes[0].miso, ENC_MOSI_PIN);
     if (!SPI.bus()) { DbgSerial.println("[ERROR] SPI init"); return; }
@@ -222,6 +537,7 @@ void ServoTask_Start()
         }
         axis.encoder.attach(pins.cs, pins.miso);
         axis.servo.begin(&axis.encoder, &axis.motor);
+        axis.servo.setAxisIndex(i);
         /* 屏蔽掉的轴: 直接 SERVO_DISABLED, update() 会在函数开头就 return,
          * 一拍 SPI 都不读。坏轴每拍要啃 12 帧(约 144µs)的重试, 两条坏轴
          * 就吃掉 288µs/ms, 那是健康轴读不到数据的直接原因之一。*/

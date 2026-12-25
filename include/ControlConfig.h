@@ -72,8 +72,9 @@
 #define SERVO_TEST_TARGET_DEG 90.0f
 #define SERVO_TEST_HOLD_MS 1500
 #define SERVO_AUTO_START 0           // 0: wait for AA target commands; 1: run the automatic sequence.
-#define SERVO_TARGET_MIN_DEG 0.0f    // 本次上电零点起算，不做 360 -> 0 的角度回绕。
+#define SERVO_TARGET_MIN_DEG (-360.0f)   // M1 正负整圈，绝对目标不回绕。
 #define SERVO_TARGET_MAX_DEG 360.0f
+constexpr float servoLimitDeg[] = {SERVO_TARGET_MAX_DEG,60.f,80.f,80.f};
 #define SERVO_STEP_DEG 90.0f          // 自动序列步距(输出轴)
 #define SERVO_STEP_COUNT 4            // 前进几步(之后同数回退)
 

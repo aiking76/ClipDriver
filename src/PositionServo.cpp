@@ -11,7 +11,7 @@ static float approach(float value, float target, float step) {
 }
 static_assert(SERVO_CW_ANGLE_SIGN == 1 || SERVO_CW_ANGLE_SIGN == -1, "Invalid CW angle sign");
 static_assert(SERVO_OUT_MAX_PCT <= MOTOR_MAX_SPEED_PCT, "Servo exceeds motor PWM limit");
-static_assert(SERVO_VEL_MAX_DPS < SERVO_MAX_MEASURED_DPS, "Speed fault threshold must exceed commanded speed");
+static_assert(1.5f * SERVO_VEL_MAX_DPS < SERVO_MAX_MEASURED_DPS, "Speed fault threshold must exceed commanded speed");
 static_assert(SERVO_MAX_SAMPLE_GAP_US * 660.0f * ENC_GEAR_RATIO < 180e6f, "Half turn at rated 110 rpm");
 
 /* trip 关闭时只记原因, 继续算控制; 打开时停机并锁 FAULT */
@@ -32,6 +32,7 @@ void PositionServo::stopOutput() {
     _velRef = 0;
     _signedVelRef = _velocityError = _piDuty = 0;
     _wrongWay = 0;
+    _checkingReverse = false;
     _progressMs = millis();
     _progressPos = _pos;
 }
@@ -70,23 +71,9 @@ void PositionServo::begin(AbsEncoder *enc, BldcMotor *mot) {
     stopOutput();
 }
 
-// A BRAKE command alone does not prove that position was retained.
-// A rejected read can be retried only with continuous accepted tracking;
-// uncertain position/other motion faults require re-establishing a reference.
+// Manual revalidation never resumes the previous motion target.
 bool PositionServo::canClearFault() const {
-    if (_state != FAULT) return false;
-    if (!_hasOrigin) return true;
-    // 只放行"反馈有疑点、但机械没跑飞"的两类:
-    //   encoder_read_failed : 本拍读失败, 位置未推进
-    //   encoder_overspeed   : 0x05 状态位, 角度帧本身是有效的
-    if (strcmp(_faultReason, "encoder_read_failed") != 0 &&
-        strcmp(_faultReason, "encoder_overspeed") != 0) return false;
-    /* 原来这里还有一条 `gapSkips() != _armedGapSkips -> false`。
-     * 那一判据是有害的: 一次连续 2 拍以上的读失败必然让 gapSkips 自增,
-     * 于是"读失败可复检"对它永远不成立, 复检按钮永远是灰的, 只能断电重启。
-     * 采样断档只说明旧零点不可信, 不代表不能恢复 —— clearFault() 会放弃
-     * 旧零点重新建立(见下面的 _keepZeroAfterRecover)。*/
-    return true;
+    return _state == FAULT;
 }
 bool PositionServo::clearFault() {
     if (_state != FAULT) return false;
@@ -126,6 +113,13 @@ void PositionServo::setTargetDeg(float deg) {
         _state = TRACK;
     }
 }
+void PositionServo::restorePosition(float pos) {
+    if (_state != DONE) return;
+    _zeroJoint = _lastJoint - pos;
+    _pos = _target = _legStartPos = _progressPos = pos;
+    _vel = 0;
+    _hasTarget = false;
+}
 void PositionServo::disable() {
     if (_mot) stopOutput();
     _state = SERVO_DISABLED;
@@ -143,7 +137,7 @@ void PositionServo::stopMotion() {
     if (_state != FAULT && _state != SERVO_DISABLED && _state != WAIT_FEEDBACK)
         _state = DONE;
 }
-void PositionServo::update() {
+void PositionServo::update(bool waitPartner, float pathScale, float speedScale) {
     if (_state == SERVO_DISABLED) return;
     uint32_t nowMs = millis();
     /* FAULT 已锁死的轴不再每拍读编码器: 读失败的轴每拍要占掉
@@ -157,8 +151,17 @@ void PositionServo::update() {
         _faultPoll = 0;
     }
     const bool tracking = _state != WAIT_FEEDBACK && _state != FAULT;
-    bool ok = tracking ? _enc->read(SERVO_MAX_MEASURED_DPS, SERVO_MAX_SAMPLE_GAP_US)
+    // Flash may stall both cores. Only the stationary write can extend one
+    // sample, and even then a displacement over 0.05 degree is rejected.
+    const bool afterWrite = _afterWrite;
+    _afterWrite = false;
+    const uint32_t gapLimit = afterWrite ? 150000U : SERVO_MAX_SAMPLE_GAP_US;
+    bool ok = tracking ? _enc->read(SERVO_MAX_MEASURED_DPS, gapLimit)
                        : _enc->read();
+    // Confirm a suspect angle with a fresh SPI read before handling a missed tick.
+    // read() retains its last accepted unwrap reference on rejection.
+    if (tracking && !afterWrite && !ok && _enc->readFailure().code == 16)
+        ok = _enc->read(SERVO_MAX_MEASURED_DPS, SERVO_MAX_SAMPLE_GAP_US);
     uint32_t nowUs = micros();
 #if SERVO_TRIP_ON_OVERSPEED
     bool healthy = ok && _enc->magnetOk() && !_enc->overSpeed();
@@ -170,11 +173,15 @@ void PositionServo::update() {
      * 使 WAIT_FEEDBACK 的静止判据永远不成立 -> startup_feedback_timeout 锁死 */
     if (tracking) {
         // Keep the last accepted timestamp and PWM through one missed update.
-        if (!ok && _enc->badFrames() == 1 && gapUs <= SERVO_MAX_SAMPLE_GAP_US) return;
-        if (ok) gapUs = _enc->lastGapUs();
+        if (!ok) {
+            if (++_badRun == 1 && gapUs <= SERVO_MAX_SAMPLE_GAP_US) return;
+        } else {
+            _badRun = 0;
+            gapUs = _enc->lastGapUs();
+        }
     }
     _lastUs = nowUs;
-    float dt = gapUs * 1e-6f;
+    float dt = (afterWrite ? SERVO_CTRL_PERIOD_US : gapUs) * 1e-6f;
     float joint = ENC_DIR_SIGN * _enc->jointContDeg();
 
     // Fault is latched; a new target cannot restart it.
@@ -268,8 +275,9 @@ void PositionServo::update() {
     // read() can succeed after discarding motion across a long gap.
     // Such a position has lost information and must not drive this loop.
     if (_enc->gapSkips() != _armedGapSkips) { feedbackFault("encoder_position_gap"); return; }
-    if (!gapUs || gapUs > SERVO_MAX_SAMPLE_GAP_US) { feedbackFault("sample_gap"); return; }
+    if (!gapUs || gapUs > gapLimit) { feedbackFault("sample_gap"); return; }
     float delta = joint - _lastJoint;
+    if (afterWrite && fabsf(delta) > 0.05f) { feedbackFault("reference_shift"); return; }
     if (fabsf(delta) > SERVO_MAX_STEP_DEG) { feedbackFault("angle_jump"); return; }
     _lastJoint = joint;
     _pos = joint - _zeroJoint;
@@ -280,6 +288,22 @@ void PositionServo::update() {
     // Keep timestamps, velocity and health checks live during endpoint dwell.
     // Only an explicit setTargetDeg() starts the next leg.
     if (_state == DONE) { _mot->emergencyStop(); return; }
+    // At an endpoint cut drive even if momentum carried the shaft past
+    // the target. A later inward command is still allowed.
+    const float limit = servoLimitDeg[_axisIndex];
+    if ((_pos >= limit && _target >= limit) || (_pos <= -limit && _target <= -limit)) {
+        stopMotion();
+        return;
+    }
+    if (_checkingReverse) {
+        // M1 only: brake first, then distinguish a transient from real reverse travel.
+        if (nowMs - _reverseSince < 25) return;
+        _checkingReverse = false;
+        if ((_reversePeak - _pos)*_reverseSign > SERVO_WRONG_WAY_DEG) {
+            feedbackFault("feedback_direction_wrong");
+            return;
+        }
+    }
     if (nowMs - _moveMs >= SERVO_TEST_TIMEOUT_MS)   TRIP_RET("move_timeout");
     float lowerTravel = fminf(_legStartPos, _target) - SERVO_TRAVEL_MARGIN_DEG;
     float upperTravel = fmaxf(_legStartPos, _target) + SERVO_TRAVEL_MARGIN_DEG;
@@ -327,16 +351,28 @@ void PositionServo::update() {
         _state = WAIT_DIRECTION;
         return;
     }
+    // 先让两路都完成换向，再允许输出。等待时仍持续采样。
+    if (waitPartner) { stopOutput(); return; }
     if (fabsf(_out) >= SERVO_MIN_PCT) {
         _wrongWay = fmaxf(0.0f, _wrongWay - delta * sign);
-        if (_wrongWay > SERVO_WRONG_WAY_DEG) TRIP_RET("feedback_direction_wrong");
+        if (_wrongWay > SERVO_WRONG_WAY_DEG) {
+            if (_axisIndex == 0) {
+                _reversePeak = _pos + sign * _wrongWay;
+                _reverseSign = sign;
+                stopOutput();
+                _reverseSince = nowMs;
+                _checkingReverse = true;
+                return;
+            }
+            TRIP_RET("feedback_direction_wrong");
+        }
         if (fabsf(_pos - _progressPos) >= SERVO_STALL_PROGRESS_DEG) {
             _progressMs = nowMs; _progressPos = _pos;
         } else if (nowMs - _progressMs >= SERVO_STALL_MS) TRIP_RET("no_position_progress");
     } else { _progressMs = nowMs; _progressPos = _pos; }
 
-    float desiredVel = fminf(SERVO_VEL_MAX_DPS, SERVO_KP_POS * fabsf(error));
-    _velRef = approach(_velRef, desiredVel, SERVO_ACCEL_DPS2 * dt);
+    float desiredVel = speedScale * fminf(SERVO_VEL_MAX_DPS * pathScale, SERVO_KP_POS * fabsf(error));
+    _velRef = approach(_velRef, desiredVel, SERVO_ACCEL_DPS2 * pathScale * dt);
     float velocityError = _velRef - sign * _vel;
     _signedVelRef = sign * _velRef;
     _velocityError = velocityError;

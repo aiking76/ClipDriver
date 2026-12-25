@@ -36,7 +36,7 @@ void loop() { FourSpiTest_Loop(); }
 #define APP_MODE_PWM_TEST   6
 #define APP_MODE_SPIN       7
 
-// Four-axis position control. Wait for UART targets on boot.
+// 四轴位置闭环，上电静止建立零点，等待串口目标。
 #define APP_MODE            APP_MODE_SERVO
 
 static void initializeWiring()

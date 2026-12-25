@@ -98,6 +98,9 @@ void sampleTask(void *)
         xSemaphoreTake(encLock, portMAX_DELAY);
         pollEncoders();
         xSemaphoreGive(encLock);
+        // Discard ticks accumulated during SPI work. Wait for the next new tick,
+        // so a slow read cannot keep this high-priority task running forever.
+        ulTaskNotifyTake(pdTRUE, 0);
     }
 }
 

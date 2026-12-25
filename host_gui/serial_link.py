@@ -15,6 +15,7 @@ class SerialLink(threading.Thread):
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._targets = {}
+        self._speed = None
         self._stops = set()
         self._stop_pending = False
         self.connected = False
@@ -30,8 +31,28 @@ class SerialLink(threading.Thread):
                 pass
             self.events.put_nowait((kind, data))
 
+    def set_speed(self, pct):
+        if not 25 <= pct <= 150:
+            raise ValueError("speed outside 25..150")
+        with self._lock:
+            self._speed = f"SPEED {int(pct)}\r\n".encode()
+
     def target(self, payload, axis=2):
         with self._lock:
+            if axis == 0:  # exclusive MARKZERO / HOME
+                if self._stop_pending or self._stops:
+                    return
+                self._targets.clear()
+            else:
+                self._targets.pop(0, None)
+            # 键 34 表示一条同时作用于 M3/M4 的联动帧。
+            if axis == 34:
+                if self._stop_pending or self._stops.intersection({3,4}):
+                    return
+                for i in (3,4):
+                    self._targets.pop(i, None)
+            elif axis in (3,4):
+                self._targets.pop(34, None)
             self._targets[axis] = payload
 
     def cancel_target(self, axis=None):
@@ -39,7 +60,10 @@ class SerialLink(threading.Thread):
             if axis is None:
                 self._targets.clear()
             else:
+                self._targets.pop(0, None)
                 self._targets.pop(axis, None)
+                if axis in (3,4):
+                    self._targets.pop(34, None)
 
     def stop_motor(self, axis=None):
         with self._lock:
@@ -48,7 +72,10 @@ class SerialLink(threading.Thread):
                 self._stops.clear()
                 self._stop_pending = True
             else:
+                self._targets.pop(0, None)
                 self._targets.pop(axis, None)
+                if axis in (3,4):
+                    self._targets.pop(34, None)
                 self._stops.add(axis)
 
     def close_link(self):
@@ -84,6 +111,9 @@ class SerialLink(threading.Thread):
                         last_target = time.monotonic()
                     else:
                         payloads = []
+                    if self._speed and not self._closing.is_set():
+                        payloads.append(self._speed)
+                        self._speed = None
                 for payload in payloads:
                     stream.write(payload)
                     self._event("tx", payload.decode().strip())
