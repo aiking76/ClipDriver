@@ -35,7 +35,8 @@ static bool inRange(int i, float value) {
 }
 
 // One NVS blob commits all four axes together. Keep the last resting position,
-// never a requested target. An interrupted move cannot be unwrapped reliably.
+// never a requested target. raw[] is no longer checked at boot, kept so the
+// blob stays the same size as records already stored in flash.
 struct Rest {
     uint32_t version;
     float pos[4];
@@ -80,28 +81,29 @@ static bool allowMotion() {
     if (dirty) return true;
     return quiet() && storeRest(true);
 }
+// 上电不做角度核对，也不等全部轴同时就绪：每个轴完成自己的启动校验进入 DONE 后，
+// 直接套用上次保存的静止位置。某一轴卡住或故障只影响它自己，不再让整机停在 boot。
+static bool bootApplied[4];
 static void verifyBoot() {
-    if (bootChecked || !quiet()) return;
-    bootChecked = true;
-    if (!rest.version) {
-        // Temporary coordinates only. A first boot is never a mechanical mark.
-        if (storageOK && !uncertain) storeRest(false);
-        return;
+    if (!storageOK) return;
+    if (!bootChecked) {
+        bootChecked = true;
+        if (!rest.version) {
+            // Temporary coordinates only. A first boot is never a mechanical mark.
+            if (!uncertain) storeRest(false);
+            return;
+        }
+        // 掉电时是否在运动都不再作为判据：轴基本不动，上电一律沿用保存位置。
+        uncertain = uncertain || rest.version != 1;
+        if (uncertain) return;
+        marked = rest.marked;
     }
-    uncertain = uncertain || rest.version != 1 || rest.moving;
-    float positions[4];
+    if (uncertain || rest.version != 1) return;
     for (int i=0; i<4; ++i) {
-        int d = int(channels[i].encoder.raw()) - int(rest.raw[i]);
-        if (d > 8192) d -= 16384;
-        if (d < -8192) d += 16384;
-        float shift = ENC_DIR_SIGN * d * (360.0f / (16384.0f * ENC_GEAR_RATIO));
-        positions[i] = rest.pos[i] + shift;
-        if (fabsf(shift) > .1f || !isfinite(positions[i]) || fabsf(positions[i]) > 361)
-            uncertain = true;
+        if (bootApplied[i] || !channels[i].servo.inPosition()) continue;
+        channels[i].servo.restorePosition(rest.pos[i]);
+        bootApplied[i] = true;
     }
-    if (uncertain) return;
-    marked = rest.marked;
-    for (int i=0; i<4; ++i) channels[i].servo.restorePosition(positions[i]);
 }
 
 struct Command {
