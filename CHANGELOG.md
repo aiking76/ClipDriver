@@ -24,7 +24,7 @@
   - `host_gui/dashboard.py`：`reference_action()` 先判按钮/确认再停键盘；`enable_keys()` 复用；回零结束后自动恢复回零前开启的键盘控制（1.5s 兜底）；`home_timeout` 提示
   - `host_gui/test_jaw.py`：新增 `test_home_restores_keys`，用例数 14→15
 - 验证：`pio run -e esp32s3_usb` 编译成功；`python -m unittest test_jaw` 15 项 OK；上位机已重启（PID 91508，COM12）
-- 未做 / 待确认：**固件尚未烧录**——COM7（ESP32 原生 USB）当前不在线，需插上原生 USB 后烧录，否则回零卡死仍会复现
+- 未做 / 待确认：固件已通过 COM7 烧录（2026-12-26 用户插上原生 USB 后，`esp32s3_usb -t upload --upload-port COM7` SUCCESS）；当时 J1 CH340 COM12 未枚举，上位机需重新插好 J1 后以 `motor_gui.py --port COM12` 启动；实机回零/键盘手感待用户复测
 
 ## [2026-12-26] 项目管理文档：README 结构与函数声明 + CHANGELOG
 - 提交：见本次提交（`main`）
