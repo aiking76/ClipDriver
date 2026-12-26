@@ -37,6 +37,7 @@
 #define SERVO_CW_ANGLE_SIGN (-1)
 #define SERVO_REVERSE_DELAY_MS 50    // 反向固定等待；另需实测 |vel|<=1.5°/s 持续 20ms 才换向
 #define SERVO_REVERSE_TIMEOUT_MS 5000
+#define SERVO_HOME_TIMEOUT_MS 15000   // 全部回零最长等待，超时自动解除 returning 防止卡死
 #define SERVO_READY_MS 1000
 #define SERVO_READY_TIMEOUT_MS 10000
 /* 启动校验允许零星坏帧: 连续这么多拍(1kHz -> 10ms)都读不到才把已累计的

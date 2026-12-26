@@ -195,7 +195,7 @@ class AxisPanel:
         self.state.config(text="●  "+name,fg=RED if fault else MINT if enabled else GOLD)
         self.metrics.config(text=f"目标 {s.target:.2f}°\n速度 {s.velocity:.1f}°/s\n输出 {s.output:.1f}%")
         warn={"blocked":"目标未接受","jaw_skew":"联动偏差超限","jaw_fault":"联动故障",
-              "jaw_blocked":"联动目标超限或未静止","home_fault":"归零中断"}.get(s.rx)
+              "jaw_blocked":"联动目标超限或未静止","home_fault":"归零中断","home_timeout":"归零超时"}.get(s.rx)
         if fault: warn=s.reason
         self.note.config(text=warn or f"误差 {s.target-s.position:+.2f}°",fg=RED if warn else MUTED)
         self.draw()
@@ -399,6 +399,9 @@ class Dashboard:
         self.holding=False
         self.repeat_timer=None
         self.key_until=0
+        self.keys_resume=False
+        self.keys_homing=False
+        self.ref_cmd_at=0
         self.key_btn=button(actions,"键盘控制 · 关",self.toggle_keys,EDGE,TEXT)
         self.key_btn.pack(side="left",padx=(6,10))
         label(actions,"W/S 俯仰   A/D 左右   Q/E 开合   1/2 正反转   ·   点按 5°   长按连续   Esc 停止",13,MUTED).pack(side="left")
@@ -440,19 +443,23 @@ class Dashboard:
         self.end_key(cancel=True)
         self.key_btn.config(text="键盘控制 · 关",bg=EDGE,fg=TEXT)
 
+    def enable_keys(self):
+        if not self.online(): return
+        self.root.focus_set()
+        # Temporarily bypass composition only on this Tk window.
+        if sys.platform=="win32":
+            for hwnd in {self.root.winfo_id(),int(self.root.wm_frame(),0)}:
+                if hwnd:
+                    self.ime_contexts[hwnd]=associate_ime(hwnd,None)
+        self.keys_on=True
+        self.key_note.config(text="等待按键")
+        self.key_btn.config(text="键盘控制 · 开",bg=MINT,fg=BG)
+
     def toggle_keys(self):
         if self.keys_on:
             self.keys_off()
         elif self.online():
-            self.root.focus_set()
-            # Temporarily bypass composition only on this Tk window.
-            if sys.platform=="win32":
-                for hwnd in {self.root.winfo_id(),int(self.root.wm_frame(),0)}:
-                    if hwnd:
-                        self.ime_contexts[hwnd]=associate_ime(hwnd,None)
-            self.keys_on=True
-            self.key_note.config(text="等待按键")
-            self.key_btn.config(text="键盘控制 · 开",bg=MINT,fg=BG)
+            self.enable_keys()
 
     def focus_out(self,event):
         if self.keys_on:
@@ -541,9 +548,15 @@ class Dashboard:
         self.home.config(state="normal" if ready and ref=="saved" else "disabled")
         text="正在全部回零" if homing else REF.get(ref,"等待零位反馈")
         self.reference.config(text=text,fg=MINT if ref=="saved" else GOLD)
+        if homing:
+            self.keys_homing=True
+        elif self.keys_resume and (self.keys_homing or time.monotonic()-self.ref_cmd_at>=1.5):
+            # 回零结束后恢复回零前开启的键盘控制，避免用户以为键盘失效。
+            self.keys_resume=False
+            self.keys_homing=False
+            if self.online() and not self.keys_on: self.enable_keys()
 
     def reference_action(self,home):
-        self.keys_off()
         self.update_reference()
         btn=self.home if home else self.mark
         if str(btn["state"])!="normal": return
@@ -551,6 +564,12 @@ class Dashboard:
         if not messagebox.askokcancel(btn["text"],msg,parent=self.root):return
         self.update_reference()
         if str(btn["state"])!="normal": return
+        if home:
+            was_on=self.keys_on
+            self.keys_off()
+            self.keys_resume=was_on
+            self.keys_homing=False
+            self.ref_cmd_at=time.monotonic()
         self.jaw.clear()
         for panel in self.panels: panel.live.set(False)
         self.link.target(b"HOME\r\n" if home else b"MARKZERO\r\n",0)

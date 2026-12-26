@@ -30,6 +30,7 @@ static char heldKey;
 static uint32_t lastJog;
 enum RefCmd : uint8_t { MARK, HOME };
 static bool returning = false;
+static uint32_t returningMs;
 static bool inRange(int i, float value) {
     return isfinite(value) && fabsf(value) <= servoLimitDeg[i];
 }
@@ -377,6 +378,7 @@ static void referenceCommand(RefCmd cmd) {
         beginJaw({},true);
         if (!jaw.active) return;
         returning = true;
+        returningMs = millis();
         for (int i=0;i<2;++i) handleCommand(channels[i],{Command::TARGET,0});
     }
 }
@@ -484,7 +486,21 @@ static void servoControlTask(void *)
             for (auto &a : channels)
                 if (a.servo.state()==PositionServo::FAULT || a.servo.state()==PositionServo::SERVO_DISABLED)
                     stopJaw("home_fault");
-            if (quiet()) returning = false;
+            // 回零结束只看本轴是否到位或无法驱动，不再要求 quiet() 全轴就绪：
+            // 任一轴编码器 WAIT_FEEDBACK/坏帧会让 quiet() 永远为假，把 returning 永久卡住。
+            if (returning && !jaw.active) {
+                bool settled = true;
+                for (int i=0;i<2;++i) {
+                    auto st = channels[i].servo.state();
+                    if (channels[i].servo.inPosition()) continue;
+                    if (st==PositionServo::FAULT || st==PositionServo::WAIT_FEEDBACK ||
+                        st==PositionServo::SERVO_DISABLED) continue;
+                    settled = false;
+                    break;
+                }
+                if (settled) returning = false;
+                else if (millis()-returningMs >= SERVO_HOME_TIMEOUT_MS) stopJaw("home_timeout");
+            }
         }
         uint32_t now = millis();
         if (dirty && storageOK && !uncertain && !returning && !jaw.active && quiet()) {

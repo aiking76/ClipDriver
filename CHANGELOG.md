@@ -14,6 +14,18 @@
 - 未做 / 待确认：未烧录、未提交、硬件疑点、需要审查的决定
 ```
 
+## [2026-12-26] 修复“全部回零”后四轴卡死：returning 不再依赖 quiet()
+- 提交：见本次提交（`main`）
+- 来源：用户反馈点击“全部回零”后所有滑块拖不动、键盘也用不了
+- 根因：`HOME` 把 `returning=true`，原逻辑只有 `quiet()`（四轴同时到位+无坏帧+磁铁正常）才解除；任一轴（如 M2 `WAIT_FEEDBACK`/坏帧）不满足就永久卡在回零态，固件丢弃后续 TARGET/HOLD，遥测 `home=1` 又把上位机面板和键盘全部禁用；同时 `reference_action()` 一开始就 `keys_off()` 且回零结束不恢复
+- 改了什么：
+  - `src/ServoTask.cpp`：回零完成改为“M3/M4 联动结束 + M1/M2 到位或 FAULT/WAIT_FEEDBACK/SERVO_DISABLED 无法驱动”，新增 `SERVO_HOME_TIMEOUT_MS=15000` 超时 `stopJaw("home_timeout")` 兜底
+  - `include/ControlConfig.h`：新增 `SERVO_HOME_TIMEOUT_MS 15000`
+  - `host_gui/dashboard.py`：`reference_action()` 先判按钮/确认再停键盘；`enable_keys()` 复用；回零结束后自动恢复回零前开启的键盘控制（1.5s 兜底）；`home_timeout` 提示
+  - `host_gui/test_jaw.py`：新增 `test_home_restores_keys`，用例数 14→15
+- 验证：`pio run -e esp32s3_usb` 编译成功；`python -m unittest test_jaw` 15 项 OK；上位机已重启（PID 91508，COM12）
+- 未做 / 待确认：**固件尚未烧录**——COM7（ESP32 原生 USB）当前不在线，需插上原生 USB 后烧录，否则回零卡死仍会复现
+
 ## [2026-12-26] 项目管理文档：README 结构与函数声明 + CHANGELOG
 - 提交：见本次提交（`main`）
 - 来源：用户要求，执行 AI 整理

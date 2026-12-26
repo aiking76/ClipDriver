@@ -185,6 +185,26 @@ class JawTests(unittest.TestCase):
         self.assertFalse(self.link._targets)
         self.assertIsNone(self.app.repeat_timer)
 
+    def test_home_restores_keys(self):
+        def line(i, home):
+            self.app.receive(f"[SERVO] 600 DONE axis={i:02d} pos=0 target=0 axes=4 ref=saved home={home} jaw=0 jog=1")
+        for i in range(1,5): line(i,0)
+        self.app.update_reference()
+        self.app.toggle_keys()
+        self.assertTrue(self.app.keys_on)
+        self.assertEqual(str(self.app.home["state"]),"normal")
+        with patch("dashboard.messagebox.askokcancel",return_value=True):
+            self.app.reference_action(True)
+        self.assertFalse(self.app.keys_on)
+        self.assertEqual(self.link._targets[0],b"HOME\r\n")
+        for i in range(1,5): line(i,1)
+        self.app.update_reference()
+        self.assertEqual(self.app.reference["text"],"正在全部回零")
+        for i in range(1,5): line(i,0)
+        self.app.update_reference()
+        self.assertEqual(self.app.reference["text"],"零位及角度已保存")
+        self.assertTrue(self.app.keys_on)
+
     def test_steps(self):
         for g,y in ((0,0),(3,3),(0,-6),(float("nan"),1)):
             with self.assertRaises(ValueError):
