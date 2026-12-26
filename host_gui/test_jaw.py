@@ -34,7 +34,7 @@ class JawTests(unittest.TestCase):
         self.app.change_speed(150)
         self.assertEqual(self.link._speed,b"SPEED 150\r\n")
         self.assertEqual(self.link._targets,{2:b"HOLD w\r\n"})
-        with self.assertRaises(ValueError): self.link.set_speed(151)
+        with self.assertRaises(ValueError): self.link.set_speed(251)
 
     def test_independent(self):
         for p in self.app.panels:
@@ -65,7 +65,7 @@ class JawTests(unittest.TestCase):
         self.assertFalse(self.link._targets)
 
     def test_ranges(self):
-        for i,(lo,hi) in enumerate(((-360,360),(-60,60),(-80,80),(-80,80)),1):
+        for i,(lo,hi) in enumerate(((-150,150),(-60,60),(-80,80),(-80,80)),1):
             for value in (lo,0,hi):
                 self.assertEqual(encode_target(value,i),f"AA{i:02d}{value:.2f}\r\n".encode())
             for value in (lo-.1,hi+.1):
@@ -101,13 +101,13 @@ class JawTests(unittest.TestCase):
         self.assertNotIn(34,self.link._targets)
 
     def test_keys(self):
-        for k, target in {"1":(1,2),"2":(1,-2),"w":(2,2),"s":(2,-2),
-                          "a":(34,(0,2)),"d":(34,(0,-2)),
-                          "q":(34,(2,0)),"e":(34,(-2,0))}.items():
+        for k, target in {"1":(1,5),"2":(1,-5),"w":(2,5),"s":(2,-5),
+                          "a":(34,(0,5)),"d":(34,(0,-5)),
+                          "q":(34,(5,0)),"e":(34,(-5,0))}.items():
             self.assertEqual(jog_target(k,[0]*4),target)
-        for pos,k in (([360,60,80,80],"1wqad"),([-360,-60,-80,-80],"2sead")):
+        for pos,k in (([150,60,80,80],"1wqad"),([-150,-60,-80,-80],"2sead")):
             for ch in k: self.assertIsNone(jog_target(ch,pos))
-        self.assertEqual(jog_target("2",[360,0,0,0]),(1,358))
+        self.assertEqual(jog_target("2",[150,0,0,0]),(1,145))
         self.assertEqual(jog_target("a",[0,0,79,0]),(34,(0,1)))
         self.assertEqual(jog_target("s",[0,-59,0,0]),(2,-60))
 
@@ -120,7 +120,7 @@ class JawTests(unittest.TestCase):
             self.assertFalse(self.link._targets)
         e.state=8
         self.app.key_press(e)
-        self.assertEqual(self.link._targets[1],encode_target(-1,1))
+        self.assertEqual(self.link._targets[1],encode_target(-4,1))
         self.app.key_release(e)
         self.assertIsNone(self.app.active_key)
         self.app.keys_off()
@@ -136,7 +136,7 @@ class JawTests(unittest.TestCase):
         self.assertFalse(self.link._targets)
         e.widget=app.root
         app.key_press(e)
-        self.assertEqual(self.link._targets[1],encode_target(-1,1))
+        self.assertEqual(self.link._targets[1],encode_target(-4,1))
         self.link._targets.clear()
         app.key_until=0
         app.key_press(e)
@@ -144,7 +144,7 @@ class JawTests(unittest.TestCase):
         app.key_release(e)
         e.keysym="Q"
         app.key_press(e)
-        self.assertEqual(self.link._targets[34],encode_jaw(2,0))
+        self.assertEqual(self.link._targets[34],encode_jaw(5,0))
         app.stop_all()
         self.assertFalse(app.keys_on)
         self.assertFalse(self.link._targets)
@@ -154,7 +154,7 @@ class JawTests(unittest.TestCase):
         self.app.toggle_keys()
         e=SimpleNamespace(keysym="w",widget=self.app.root,state=0)
         self.app.key_press(e)
-        self.assertEqual(self.link._targets[2],encode_target(4,2))
+        self.assertEqual(self.link._targets[2],encode_target(7,2))
         self.app.root.after_cancel(self.app.repeat_timer)
         self.app.repeat_key()
         self.assertEqual(self.link._targets[2],b"HOLD w\r\n")
@@ -180,7 +180,7 @@ class JawTests(unittest.TestCase):
 
     def test_boundary_no_command(self):
         self.app.toggle_keys()
-        self.app.receive("[SERVO] 600 DONE axis=01 pos=-360 target=-360 axes=4 ref=saved home=0 jaw=0 jog=1")
+        self.app.receive("[SERVO] 600 DONE axis=01 pos=-150 target=-150 axes=4 ref=saved home=0 jaw=0 jog=1")
         self.app.key_press(SimpleNamespace(keysym="2",widget=self.app.root,state=0))
         self.assertFalse(self.link._targets)
         self.assertIsNone(self.app.repeat_timer)

@@ -316,7 +316,7 @@ void PositionServo::update(bool waitPartner, float pathScale, float speedScale) 
         if (fabsf(_vel) <= SERVO_STOP_VEL_DPS) {
             if (!_stoppedTiming) { _stoppedTiming = true; _stoppedMs = nowMs; }
         } else _stoppedTiming = false;
-        if (nowMs - _directionMs >= SERVO_REVERSE_DELAY_MS && _stoppedTiming && nowMs - _stoppedMs >= 100) {
+        if (nowMs - _directionMs >= SERVO_REVERSE_DELAY_MS && _stoppedTiming && nowMs - _stoppedMs >= 20) {
             if (!_mot->setDirection(_pendingCCW)) {
 #if SERVO_TRIPS_ENABLE
                 trip("direction_rejected"); return;

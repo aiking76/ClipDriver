@@ -17,25 +17,25 @@
  * 一条读失败的轴每拍要吃掉 (1+ENC_RETRY_MAX)×3 帧 SPI, 两条同时坏就会把
  * 1kHz 控制环顶过 1ms, 让本来健康的轴 sample_gap 连锁进 FAULT。 */
 #define SERVO_FAULT_POLL_DIV 10
-#define SERVO_KP_POS 2.0f
-#define SERVO_VEL_MAX_DPS 60.0f
-#define SERVO_ACCEL_DPS2 150.0f
-#define SERVO_POS_TOL_DEG 0.4f
+#define SERVO_KP_POS 4.0f
+#define SERVO_VEL_MAX_DPS 90.0f
+#define SERVO_ACCEL_DPS2 400.0f
+#define SERVO_POS_TOL_DEG 0.5f
 #define SERVO_POS_HYST_DEG 1.0f      // 已进容差后, 涨到这么大才退出(防止边界抖动)
 #define SERVO_STOP_VEL_DPS 1.5f
-#define SERVO_SETTLE_MS 300
+#define SERVO_SETTLE_MS 150
 #define SERVO_KP_VEL 1.2f
 #define SERVO_KI_VEL 2.0f
 #define SERVO_VEL_LPF_HZ 15.0f
-#define SERVO_OUT_MAX_PCT 30.0f
-#define SERVO_INT_MAX_PCT 30.0f
+#define SERVO_OUT_MAX_PCT 45.0f
+#define SERVO_INT_MAX_PCT 45.0f
 #define SERVO_MIN_PCT 12.0f
-#define SERVO_DUTY_SLEW_PCT_S 150.0f
+#define SERVO_DUTY_SLEW_PCT_S 400.0f
 
 // The user's CW logs show decreasing joint angle with ENC_DIR_SIGN=+1.
 // This sign describes corrected joint angle, including ENC_DIR_SIGN.
 #define SERVO_CW_ANGLE_SIGN (-1)
-#define SERVO_REVERSE_DELAY_MS 1500
+#define SERVO_REVERSE_DELAY_MS 50    // 反向固定等待；另需实测 |vel|<=1.5°/s 持续 20ms 才换向
 #define SERVO_REVERSE_TIMEOUT_MS 5000
 #define SERVO_READY_MS 1000
 #define SERVO_READY_TIMEOUT_MS 10000
@@ -63,7 +63,7 @@
 #define SERVO_READY_HOLD_DEG 0.02f
 #define SERVO_MAX_SAMPLE_GAP_US 2400UL  // one missed 1 ms tick plus jitter
 #define SERVO_MAX_STEP_DEG 0.8f
-#define SERVO_MAX_MEASURED_DPS 120.0f
+#define SERVO_MAX_MEASURED_DPS 300.0f
 #define SERVO_WRONG_WAY_DEG 0.5f
 #define SERVO_TRAVEL_MARGIN_DEG 5.0f
 #define SERVO_STALL_MS 2500
@@ -72,8 +72,8 @@
 #define SERVO_TEST_TARGET_DEG 90.0f
 #define SERVO_TEST_HOLD_MS 1500
 #define SERVO_AUTO_START 0           // 0: wait for AA target commands; 1: run the automatic sequence.
-#define SERVO_TARGET_MIN_DEG (-360.0f)   // M1 正负整圈，绝对目标不回绕。
-#define SERVO_TARGET_MAX_DEG 360.0f
+#define SERVO_TARGET_MIN_DEG (-150.0f)   // M1 正负 150°，绝对目标不回绕。
+#define SERVO_TARGET_MAX_DEG 150.0f
 constexpr float servoLimitDeg[] = {SERVO_TARGET_MAX_DEG,60.f,80.f,80.f};
 #define SERVO_STEP_DEG 90.0f          // 自动序列步距(输出轴)
 #define SERVO_STEP_COUNT 4            // 前进几步(之后同数回退)

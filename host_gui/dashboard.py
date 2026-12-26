@@ -382,12 +382,12 @@ class Dashboard:
         label(row,"四轴速度",15,MINT,bold=True).pack(side="left")
         self.speed_text=label(row,"等待反馈",14,MUTED)
         self.speed_text.pack(side="right")
-        self.speed_bar=tk.Scale(self.left,variable=self.speed,from_=25,to=150,resolution=5,
+        self.speed_bar=tk.Scale(self.left,variable=self.speed,from_=25,to=250,resolution=5,
             orient="horizontal",bg=PANEL,troughcolor=EDGE,activebackground=MINT,
             highlightthickness=0,showvalue=False,bd=0,width=12,sliderlength=22,
             command=self.change_speed,state="disabled")
         self.speed_bar.pack(fill="x",pady=6)
-        label(self.left,"25%      原速 100%      150%",12,MUTED).pack(fill="x")
+        label(self.left,"25%      原速 100%      250%",12,MUTED).pack(fill="x")
         actions=tk.Frame(body,bg=BG)
         actions.grid(row=2,column=0,columnspan=2,sticky="ew",pady=(10,0),padx=4)
         self.mark=button(actions,"记录当前为零位",lambda:self.reference_action(False))
@@ -401,7 +401,7 @@ class Dashboard:
         self.key_until=0
         self.key_btn=button(actions,"键盘控制 · 关",self.toggle_keys,EDGE,TEXT)
         self.key_btn.pack(side="left",padx=(6,10))
-        label(actions,"W/S 俯仰   A/D 左右   Q/E 开合   1/2 正反转   ·   点按 2°   长按连续   Esc 停止",13,MUTED).pack(side="left")
+        label(actions,"W/S 俯仰   A/D 左右   Q/E 开合   1/2 正反转   ·   点按 5°   长按连续   Esc 停止",13,MUTED).pack(side="left")
         self.ime_contexts={}
         self.key_note=label(footer,"",13,MINT)
         self.key_note.pack(side="left",padx=16)
@@ -421,7 +421,7 @@ class Dashboard:
         self.speed_text.config(text=f"{pct}%  调节中",fg=GOLD)
 
     def show_speed(self,field):
-        if not field or not field.isdigit() or not 25<=int(field)<=150:
+        if not field or not field.isdigit() or not 25<=int(field)<=250:
             self.speed_bar.config(state="disabled")
             self.speed_text.config(text="需升级固件",fg=MUTED)
             return
@@ -429,7 +429,7 @@ class Dashboard:
         if time.monotonic()<self.speed_until: return
         pct=int(field)
         if self.speed.get()!=pct: self.speed.set(pct)
-        self.speed_text.config(text=f"{pct}%  ·  上限 {pct*.6:g}°/s",fg=MINT)
+        self.speed_text.config(text=f"{pct}%  ·  上限 {pct*.9:g}°/s",fg=MINT)
 
     def keys_off(self):
         for hwnd,context in self.ime_contexts.items():
@@ -491,7 +491,7 @@ class Dashboard:
         self.key_note.config(text=f"{key.upper()}  长按")
         self.holding=True
         self.link.target(f"HOLD {key}\r\n".encode(),axis)
-        self.repeat_timer=self.root.after(100,self.repeat_key)
+        self.repeat_timer=self.root.after(30,self.repeat_key)
 
     def key_release(self,event):
         if self.active_key==motion_key(event): self.end_key()
@@ -524,10 +524,10 @@ class Dashboard:
             panel.value.set(f"{target:.2f}")
             panel.sync_entry()
             panel.send()
-        self.key_until=time.monotonic()+.25
+        self.key_until=time.monotonic()+.15
         self.key_note.config(text=f"{key.upper()}  点按")
         self.active_key=key
-        self.repeat_timer=self.root.after(250,self.repeat_key)
+        self.repeat_timer=self.root.after(30,self.repeat_key)
         return "break"
 
     def update_reference(self):

@@ -32,8 +32,8 @@ class SerialLink(threading.Thread):
             self.events.put_nowait((kind, data))
 
     def set_speed(self, pct):
-        if not 25 <= pct <= 150:
-            raise ValueError("speed outside 25..150")
+        if not 25 <= pct <= 250:
+            raise ValueError("speed outside 25..250")
         with self._lock:
             self._speed = f"SPEED {int(pct)}\r\n".encode()
 
@@ -105,7 +105,7 @@ class SerialLink(threading.Thread):
                     elif self._stops:
                         payloads = [f"STOP{axis:02d}\r\n".encode() for axis in sorted(self._stops)]
                         self._stops.clear()
-                    elif self._targets and time.monotonic() - last_target >= 0.1:
+                    elif self._targets and time.monotonic() - last_target >= 0.03:
                         payloads = list(self._targets.values())
                         self._targets.clear()
                         last_target = time.monotonic()

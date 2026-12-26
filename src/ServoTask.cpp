@@ -160,7 +160,7 @@ static void dispatch(const char *line)
     if (!strncmp(line,"SPEED ",6)) {
         char *end;
         long value = strtol(line+6,&end,10);
-        if (!*end && value>=25 && value<=150) {
+        if (!*end && value>=25 && value<=250) {
             int pct = int(value);
             xQueueOverwrite(speedQueue,&pct);
         }
@@ -330,24 +330,27 @@ static void endJog() {
     else handleCommand(channels[i],{Command::STOP,0});
 }
 
-// One heartbeat moves the reference forward by up to 2 degrees. Bound the
-// lead while waiting for a direction change. Do not reset the jaw path origin.
+// One heartbeat moves the reference forward by up to 8 degrees (x speed).
+// Bound the lead so a long press can reach full speed without running away.
+// Do not reset the jaw path origin.
 static void extendJog(char key) {
     const int first=jogAxis(key);
     const int count=first==2 ? 2 : 1;
     if (returning || (heldKey && key!=heldKey) || (first==2 && !jaw.active)) return;
+    if (!allowMotion()) return;
     float sign=strchr("1waq",key) ? 1.f : -1.f;
     float dirs[]={sign, (key=='a'||key=='d') ? -sign : sign};
-    float step=2.f * speedPct / 100.f;
+    float step=8.f * speedPct / 100.f;
     for (int j=0;j<count;++j) {
         auto &axis=channels[first+j];
         auto &s=axis.servo;
-        if (strcmp(axis.rx,"accepted") || (s.state()!=PositionServo::TRACK &&
-            s.state()!=PositionServo::WAIT_DIRECTION && s.state()!=PositionServo::SETTLING)) return;
+        auto st=s.state();
+        if (st!=PositionServo::TRACK && st!=PositionServo::WAIT_DIRECTION &&
+            st!=PositionServo::SETTLING && st!=PositionServo::DONE) return;
         if (first==2 && fabsf(jaw.ratio[j]-dirs[j])>.001f) return;
         float lead=dirs[j]*(s.targetDeg()-s.posDeg());
         if (lead < -.4f) return;
-        step=fminf(step, fminf(10.f-lead,servoLimitDeg[first+j]-dirs[j]*s.targetDeg()));
+        step=fminf(step, fminf(30.f-lead,servoLimitDeg[first+j]-dirs[j]*s.targetDeg()));
     }
     heldKey=key;
     lastJog=millis();

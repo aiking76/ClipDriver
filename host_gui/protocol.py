@@ -11,7 +11,7 @@ HEADER = re.compile(r"^\[SERVO\]\s+(\d+)\s+([A-Z_]+)\b")
 FIELDS = re.compile(r"(\w+)=([^\s]+)")
 
 
-LIMITS = ((-360,360),(-60,60),(-80,80),(-80,80))
+LIMITS = ((-150,150),(-60,60),(-80,80),(-80,80))
 
 
 def encode_target(degrees: float, axis=None) -> bytes:
@@ -97,14 +97,14 @@ def jog_target(key, positions):
     if axis != 34:
         lo, hi = LIMITS[axis-1]
         pos = positions[axis-1]
-        dest = round(max(lo,min(hi,pos+sign*2)),2)
+        dest = round(max(lo,min(hi,pos+sign*5)),2)
         if (dest-pos)*sign <= .4:
             return None
         return axis, dest
     # 联动按两轴较小的剩余行程一起缩短，不允许单边越界。
     yaw = key in ("a","d")
     directions = (sign,-sign if yaw else sign)
-    room = min(2.,*(80-d*p for d,p in zip(directions,positions[2:])))
+    room = min(5.,*(80-d*p for d,p in zip(directions,positions[2:])))
     step = sign*math.floor(room*100)/100
     if room < .5:
         return None
