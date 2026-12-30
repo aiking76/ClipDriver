@@ -1,4 +1,5 @@
 #include "ServoTask.h"
+#include "Radio.h"
 #include "MotorConfig.h"
 #include "AbsEncoder.h"
 #include "BldcMotor.h"
@@ -391,7 +392,8 @@ static void servoLogTask(void *)
         xQueueReceive(telemetry, &frame, portMAX_DELAY);
         for (uint8_t i = 0; i < axisCount; ++i) {
             const auto &s = frame.data[i];
-            DbgSerial.printf("[SERVO] %lu %s axis=%02u pos=%.2f target=%.2f vel=%.2f out=%.1f%% "
+            char line[384];
+            snprintf(line,sizeof line,"[SERVO] %lu %s axis=%02u pos=%.2f target=%.2f vel=%.2f out=%.1f%% "
                              "reason=%s rx=%s requested=%.2f canRetry=%u cmd=%lu bad=%lu badT=%lu egap=%lu raw=%lu status=%02X "
                              "frm=%02X,%02X,%02X axes=4 jaw=%u ref=%s home=%u jog=1 speed=%d\n",
                              (unsigned long)s.ms, s.state, unsigned(i+1), s.pos, s.target,
@@ -400,6 +402,10 @@ static void servoLogTask(void *)
                              (unsigned long)s.gap,
                              (unsigned long)s.raw, unsigned(s.status),
                              unsigned(s.frm[0]), unsigned(s.frm[1]), unsigned(s.frm[2]), unsigned(s.linked), s.reference, unsigned(s.homing), frame.speed);
+#if CLIP_BLE
+            radioLog(line);
+#endif
+            DbgSerial.print(line);
         }
     }
 }
@@ -421,6 +427,22 @@ static void servoControlTask(void *)
     for (;;) {
         // 同一拍先处理命令，再采样控制。独立调试与联动不可同时接管 M3/M4。
         verifyBoot();
+#if CLIP_BLE
+        char line[32];
+        int status=radioPoll(line);
+        if (status<0) {
+            heldKey=0;
+            xQueueReset(referenceQueue);
+            xQueueReset(speedQueue);
+            xQueueReset(jogQueue);
+            stopJaw("link_lost");
+            for (auto &axis : channels) {
+                xQueueReset(axis.commands);
+                axis.servo.stopMotion();
+                axis.rx="link_lost";
+            }
+        } else if (status>0) dispatch(line);
+#endif
         xQueueReceive(speedQueue,&speedPct,0);
         RefCmd action;
         bool hasRef = xQueueReceive(referenceQueue,&action,0) == pdTRUE;
@@ -567,8 +589,13 @@ void ServoTask_Start()
             DbgSerial.printf("[SERVO] axis=%02u masked off\n", unsigned(i + 1));
         }
     }
-    if (xTaskCreatePinnedToCore(servoLogTask, "ServoLog", 4096, nullptr, 2, nullptr, 0) != pdPASS ||
+#if CLIP_BLE
+    radioStart();
+#endif
+    if (xTaskCreatePinnedToCore(servoLogTask, "ServoLog", 6144, nullptr, 2, nullptr, 0) != pdPASS ||
+#if !CLIP_BLE
         xTaskCreatePinnedToCore(servoRxTask, "ServoRx", 4096, nullptr, 3, nullptr, 0) != pdPASS ||
+#endif
         xTaskCreatePinnedToCore(servoControlTask, "Servo", 8192, nullptr, 6, nullptr, MOTOR_TASK_CORE) != pdPASS)
         DbgSerial.println("[ERROR] servo task init");
 }

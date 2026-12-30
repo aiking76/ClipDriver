@@ -13,6 +13,7 @@ void loop() { FourSpiTest_Loop(); }
 #include "RawSpiLog.h"
 #include "SimpleServo.h"
 #include "ServoTask.h"
+#include "Radio.h"
 #include "PwmOnlyTest.h"
 #include "AxisSpinTest.h"
 
@@ -68,7 +69,11 @@ void setup()
 
     DbgSerial.println();
     DbgSerial.println("=== ESP32-S3 BLDC + SPI 绝对编码器 (FreeRTOS) ===");
+#if CLIP_BLE && APP_MODE == APP_MODE_SERVO
+    DbgSerial.println("[HOST] ClipDriver BLE | J1 log only");
+#else
     DbgSerial.println("[HOST] UART1 115200 | AA0190 ... AA0490 | STOP01 ... STOP04 | STOP");
+#endif
 
 #if   APP_MODE == APP_MODE_OPENLOOP
     MotorTask_Start();

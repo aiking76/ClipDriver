@@ -13,7 +13,7 @@ if not errorlevel 1 (
   )
   set "MOTOR_PYTHON=python"
 )
-%MOTOR_PYTHON% -c "import serial" >nul 2>nul
+%MOTOR_PYTHON% -c "import serial, bleak, cryptography" >nul 2>nul
 if errorlevel 1 (
   %MOTOR_PYTHON% -m pip install -r requirements.txt
   if errorlevel 1 (

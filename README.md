@@ -10,10 +10,18 @@ ESP32-S3 四轴无刷关节位置闭环（SPI 磁编码器 + 电机驱动器）�
 | --- | --- |
 | 编译 | `pio run -e esp32s3_usb` |
 | 烧录 | `pio run -e esp32s3_usb -t upload --upload-port COM7`（ESP32-S3 原生 USB，VID 303A） |
-| 上位机 | `cd host_gui && python motor_gui.py --port COM12`（J1 调试 UART，CH340，115200） |
+| 无线上位机 | `py -3 host_gui/motor_gui.py --port BLE` 或双击 `host_gui/start_gui.bat` 选 BLE 后连接 |
 | 测试 | `cd host_gui && python -m unittest test_jaw` |
 
-两个串口不要混用：烧录用原生 USB，角度命令与遥测走 J1。若默认 Python 缺 `pyserial`，用 `C:\ProgramData\miniconda3\python.exe` 并清空 `PYTHONNOUSERSITE`。修改 Python 后需重启上位机。
+## BLE 台架使用
+
+本机已配置。保持控制板独立供电，打开 Windows 蓝牙，关闭其他占用 ClipDriver 的程序。无需切换 WLAN 或手工配对。连接后检查实时反馈 4/4 和各轴状态。掉线后手动点连接，重新确认状态，不自动恢复动作。只有静止台架通信经过验证，保留硬件停机手段。
+
+新工作区先执行 `py -3 -m pip install -r host_gui/requirements.txt`。首次为新板配置时用 `py -3 host_gui/setup_ble.py` 创建本机私钥文件 `.codex-local/clip_key.h`（拒绝覆盖），再 `pio run -e esp32s3_usb -t clean` 并编译烧录。确认电机动力隔离、当前芯片和原生 USB 端口后再复位烧录，表中 COM7 仅为示例。保护本地共享密钥和含密钥的固件，不要上传。换机须安全迁移同一密钥，或更换密钥并重新烧录。无此文件的干净构建沿用旧 UART 模式，此时可用 `--port COM12` 等实际 J1 端口。BLE 构建的 J1 只输出 115200 日志。
+
+- `src/Radio.cpp` 和 `host_gui/ble_link.py` 通过 GATT 写入命令、通知返回原有四轴文本，要求 MTU ≥ 80。双端各生成 16 字节随机数，以 HMAC-SHA256 派生会话密钥。AES-256-GCM 认证加密，方向和递增序号区分包，命令携带最近板端时间戳，超过 400 ms 拒绝。只允许一个连接，未认证连接约 10 s 后释放。无法防止射频干扰、连接占用或物理读取固件。
+- 心跳约 100 ms。板端断连或 500 ms 未收到有效包会清队列并停止四轴。上位机心跳超过 400 ms 或任一轴遥测超过 500 ms 会断开。写入成功只代表传输，动作结果看反馈。
+- 关闭上位机后运行 `py -3 host_gui/bench_ble.py 90` 测心跳和遥测，追加 `--axes 1 3` 只统计 M1/M3，或用 `--pause` 测停发心跳后断连。测试只发送回声请求，要求四轴初始 cmd=0、输出为零。通知序号缺口、各轴帧间隔和编码器 badT 分开统计。
 
 ## 目录结构
 

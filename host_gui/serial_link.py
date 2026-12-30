@@ -82,6 +82,26 @@ class SerialLink(threading.Thread):
         self.stop_motor()
         self._closing.set()
 
+    def outgoing(self, last_target):
+        with self._lock:
+            if self._stop_pending:
+                self._stop_pending = False
+                self._stops.clear()
+                payloads = [STOP_COMMAND]
+            elif self._stops:
+                payloads = [f"STOP{axis:02d}\r\n".encode() for axis in sorted(self._stops)]
+                self._stops.clear()
+            elif self._targets and time.monotonic() - last_target >= 0.03:
+                payloads = list(self._targets.values())
+                self._targets.clear()
+                last_target = time.monotonic()
+            else:
+                payloads = []
+            if self._speed and not self._closing.is_set():
+                payloads.append(self._speed)
+                self._speed = None
+        return payloads, last_target
+
     def run(self):
         stream = None
         try:
@@ -97,23 +117,7 @@ class SerialLink(threading.Thread):
             pending = bytearray()
             last_target = 0.0
             while not self._closing.is_set():
-                with self._lock:
-                    if self._stop_pending:
-                        self._stop_pending = False
-                        self._stops.clear()
-                        payloads = [STOP_COMMAND]
-                    elif self._stops:
-                        payloads = [f"STOP{axis:02d}\r\n".encode() for axis in sorted(self._stops)]
-                        self._stops.clear()
-                    elif self._targets and time.monotonic() - last_target >= 0.03:
-                        payloads = list(self._targets.values())
-                        self._targets.clear()
-                        last_target = time.monotonic()
-                    else:
-                        payloads = []
-                    if self._speed and not self._closing.is_set():
-                        payloads.append(self._speed)
-                        self._speed = None
+                payloads, last_target = self.outgoing(last_target)
                 for payload in payloads:
                     stream.write(payload)
                     self._event("tx", payload.decode().strip())

@@ -351,13 +351,13 @@ class Dashboard:
                   selectforeground=[("readonly",TEXT)])
         self.port = ttk.Combobox(top, state="readonly", font=(MONO,-16), width=9,style="Port.TCombobox")
         self.port.pack(side="right")
-        label(top,"UART  115200",14,MUTED,MONO).pack(side="right",padx=12)
+        label(top,"BLE / UART",14,MUTED,MONO).pack(side="right",padx=12)
         self.refresh()
         footer = tk.Frame(root,bg=BG)
         footer.pack(side="bottom",fill="x",padx=24,pady=(6,12))
         self.status = label(footer,"●  未连接",14,MUTED)
         self.status.pack(side="left")
-        button(footer,"串口日志",self.show_log).pack(side="right")
+        button(footer,"通信日志",self.show_log).pack(side="right")
         self.reference = label(footer,"等待位置反馈",13,GOLD)
         self.reference.pack(side="right",padx=16)
         body=tk.Frame(root,bg=BG)
@@ -576,7 +576,7 @@ class Dashboard:
 
     def refresh(self):
         ports = sorted(list_ports.comports(),key=lambda p:(p.vid!=0x1a86,p.device))
-        names = [p.device for p in ports]
+        names = ["BLE"] + [p.device for p in ports]
         self.port.config(values=names)
         if self.port.get() not in names:
             self.port.set(names[0] if names else "")
@@ -596,13 +596,17 @@ class Dashboard:
         if not self.port.get():
             self.status.config(text="请接入串口并刷新",fg=GOLD)
             return
-        self.link = SerialLink(self.port.get())
+        if self.port.get() == "BLE":
+            from ble_link import BleLink
+            self.link = BleLink("BLE")
+        else:
+            self.link = SerialLink(self.port.get())
         self.started = time.monotonic()
         self.closing = False
         self.port.config(state="disabled")
         self.refresh_btn.config(state="disabled")
         self.toggle_btn.config(text="断开",bg=EDGE,fg=TEXT)
-        self.status.config(text="等待四轴反馈",fg=GOLD)
+        self.status.config(text="正在搜索并验证 ClipDriver…" if self.port.get()=="BLE" else "等待四轴反馈",fg=GOLD)
         self.link.start()
 
     def stop_all(self):
@@ -619,7 +623,7 @@ class Dashboard:
             self.log_window.lift()
             return
         self.log_window = tk.Toplevel(self.root)
-        self.log_window.title("串口日志  /  RX + TX")
+        self.log_window.title("通信日志  /  RX + TX")
         self.console = tk.Text(self.log_window,bg=DARK,fg=TEXT,font=(MONO,-14),
                                width=114,height=30,padx=14,pady=10,wrap="char")
         self.console.pack(fill="both",expand=True)
@@ -676,7 +680,7 @@ class Dashboard:
                 self.port.config(state="readonly")
                 self.toggle_btn.config(text="连接",bg=MINT,fg=BG,state="normal")
                 self.refresh_btn.config(state="normal")
-                self.status.config(text="连接已关闭  ·  详情见串口日志",fg=MUTED)
+                self.status.config(text="连接已关闭  ·  详情见通信日志",fg=MUTED)
                 for panel in self.panels:
                     panel.reset("离线")
         if self.online():
@@ -690,7 +694,7 @@ class Dashboard:
                 self.status.config(text=f"●  {self.link.port}    /    实时反馈  {count} / 4",
                                    fg=MINT if count==4 else GOLD)
             elif time.monotonic()-self.started > 2 and "固件" not in self.status["text"]:
-                self.status.config(text="未收到反馈，请检查 J1 串口和波特率",fg=GOLD)
+                self.status.config(text="未收到反馈，请检查连接",fg=GOLD)
         self.update_reference()
         self.jaw.refresh()
         self.timer = self.root.after(40,self.poll)
